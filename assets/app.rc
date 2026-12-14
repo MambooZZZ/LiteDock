@@ -1,0 +1,4 @@
+#include <winresrc.h>
+
+// Application manifest (Per-Monitor V2 DPI)
+1 RT_MANIFEST "app.manifest"

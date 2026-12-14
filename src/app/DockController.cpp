@@ -1,0 +1,1238 @@
+#include "app/DockController.h"
+#include "core/Launcher.h"
+#include "ui/ContextMenu.h"
+#include "utils/Logger.h"
+#include "utils/Win32Helpers.h"
+
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <windowsx.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace litedock {
+
+DockController::DockController() = default;
+
+DockController::~DockController() {
+    Shutdown();
+}
+
+bool DockController::Initialize(HINSTANCE hInst) {
+    hInst_ = hInst;
+    LARGE_INTEGER freq = {};
+    QueryPerformanceFrequency(&freq);
+    perfFreq_ = freq.QuadPart > 0 ? freq.QuadPart : 1000;
+
+    std::wstring exeDir = GetExeDirectory();
+    Logger::Init(exeDir + L"\\LiteDock.log");
+
+    configMgr_ = std::make_unique<ConfigManager>(exeDir + L"\\config.json");
+    configMgr_->Load(config_);
+
+    monitor_ = MonitorManager::GetTargetMonitor(config_.monitorIndex);
+
+    // Compute initial geometry (sit lower near bottom edge like reference screenshot)
+    float visibleReflDip = config_.showReflection ? std::min(13.0f, config_.iconSize * config_.reflectionRatio) : 6.0f;
+    winHeightDip_ = config_.magnifiedSize + 18.0f + visibleReflDip;
+    baselineYDip_ = config_.magnifiedSize + 16.0f;
+    winWidthDip_ = 480.0f;
+
+    int wPx = static_cast<int>(std::ceil(winWidthDip_ * monitor_.scale));
+    int hPx = static_cast<int>(std::ceil(winHeightDip_ * monitor_.scale));
+    int monW = monitor_.monitorRect.right - monitor_.monitorRect.left;
+    int xPx = monitor_.monitorRect.left + (monW - wPx) / 2;
+    int yPx = monitor_.monitorRect.bottom - hPx - config_.bottomEdgeOffset;
+
+    if (!window_.Create(hInst_, xPx, yPx, wPx, hPx,
+                        [this](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, bool& handled) {
+                            return HandleWindowMessage(hwnd, msg, wp, lp, handled);
+                        })) {
+        return false;
+    }
+
+    if (!renderer_.Initialize(window_.Handle(), static_cast<UINT>(wPx), static_cast<UINT>(hPx), monitor_.dpi)) {
+        Logger::Error(L"DockRenderer failed to initialize.");
+        return false;
+    }
+
+    hotkeys_.RegisterDefaults(window_.Handle());
+
+    edgeHide_.Initialize(
+        hInst_,
+        monitor_.monitorRect,
+        config_.swipeEdgeActivation,
+        [this]() { SummonFromEdge(); });
+
+    previewPopup_.Initialize(
+        hInst_,
+        [](HWND targetHwnd) {
+            Launcher::FocusOrToggleWindow(targetHwnd);
+        },
+        [this](HWND targetHwnd) {
+            if (targetHwnd && IsWindow(targetHwnd)) {
+                PostMessageW(targetHwnd, WM_CLOSE, 0, 0);
+            }
+            previewActiveIndex_ = -1;
+        },
+        [this]() {
+            if (window_.Handle()) {
+                SetTimer(window_.Handle(), kPreviewHideTimerId, 240, nullptr);
+            }
+        });
+
+    // Apply configured taskbar visibility
+    if (config_.hideSystemTaskbar) {
+        taskbar_.SetHideTaskbarEnabled(true);
+    }
+
+    // Populate icons & running apps
+    RebuildDisplayItems();
+    RecalculateWindowGeometry(true);
+
+    // Event-driven window monitoring (zero polling)
+    windowTracker_.Start(window_.Handle(), [this]() {
+        if (window_.Handle()) {
+            SetTimer(window_.Handle(), kWindowDebounceTimerId, 75, nullptr);
+        }
+    });
+
+    UpdateAutoHideState();
+    return true;
+}
+
+void DockController::Shutdown() {
+    StopAnimationLoop();
+    settingsWindow_.Close();
+    previewPopup_.Destroy();
+    windowTracker_.Stop();
+    hotkeys_.UnregisterAll();
+    edgeHide_.Destroy();
+    taskbar_.RestoreTaskbar();
+    renderer_.Release();
+    window_.Destroy();
+}
+
+void DockController::RebuildDisplayItems() {
+    auto runningGroups = windowTracker_.QueryRunningGroups();
+
+    // Build fast lookup map by stable groupKey
+    std::unordered_map<std::wstring, const RunningAppGroup*> groupByKey;
+    groupByKey.reserve(runningGroups.size());
+    for (const auto& grp : runningGroups) {
+        groupByKey[grp.groupKey] = &grp;
+    }
+
+    std::vector<DockItem> next;
+    next.reserve(config_.pinnedItems.size() + runningGroups.size() + 3);
+
+    std::unordered_set<std::wstring> matchedGroupKeys;
+
+    // 1. Pinned items (with running state merged into pinned shortcuts)
+    for (const auto& pinned : config_.pinnedItems) {
+        DockItem item = pinned;
+        item.isRunning = false;
+        item.windows.clear();
+
+        if (item.kind == DockItemKind::PinnedApp && !item.resolvedExePath.empty()) {
+            for (const auto& grp : runningGroups) {
+                // Only merge primary app windows into the pinned icon; keep auxiliary windows
+                // (e.g. WeChat image preview) as their own separate icon on the right!
+                if (!grp.isAuxiliaryWindow && !grp.exePathLower.empty() && grp.exePathLower == item.resolvedExePath) {
+                    item.isRunning = true;
+                    item.windows = grp.windows;
+                    if (item.aumid.empty() && !grp.aumid.empty()) {
+                        item.aumid = grp.aumid;
+                    }
+                    matchedGroupKeys.insert(grp.groupKey);
+                    break;
+                }
+            }
+        }
+        next.push_back(std::move(item));
+    }
+
+    // 2. Separator before dynamic running apps / system tray toggle
+    DockItem sep;
+    sep.kind = DockItemKind::Separator;
+    next.push_back(std::move(sep));
+
+    // 3. Unpinned running applications in STABLE first-seen order (with smooth enter & exit animations)
+    bool anyTransitionStarted = false;
+    if (config_.showRunningApps) {
+        // Index old running items so closed ones can animate smoothly out in-place
+        std::unordered_map<std::wstring, const DockItem*> oldRunningByKey;
+        for (const auto& oi : displayItems_) {
+            if (oi.kind == DockItemKind::RunningApp && !oi.resolvedExePath.empty()) {
+                oldRunningByKey[oi.resolvedExePath] = &oi;
+            }
+        }
+
+        // Remove keys that matched a pinned app OR have already finished exiting
+        runningOrder_.erase(
+            std::remove_if(runningOrder_.begin(), runningOrder_.end(), [&](const std::wstring& key) {
+                if (matchedGroupKeys.count(key) > 0) return true;
+                if (groupByKey.find(key) != groupByKey.end()) return false;
+                auto oldIt = oldRunningByKey.find(key);
+                if (oldIt == oldRunningByKey.end()) return true;
+                return oldIt->second->isExiting && oldIt->second->enterProgress <= 0.001f;
+            }),
+            runningOrder_.end());
+
+        // Append newly opened unpinned apps to the right end
+        std::unordered_set<std::wstring> existingOrder(runningOrder_.begin(), runningOrder_.end());
+        for (const auto& grp : runningGroups) {
+            if (matchedGroupKeys.count(grp.groupKey) > 0) continue;
+            if (existingOrder.insert(grp.groupKey).second) {
+                runningOrder_.push_back(grp.groupKey);
+            }
+        }
+
+        for (const auto& key : runningOrder_) {
+            auto it = groupByKey.find(key);
+            if (it != groupByKey.end()) {
+                const RunningAppGroup& grp = *it->second;
+                DockItem runItem;
+                runItem.kind = DockItemKind::RunningApp;
+                runItem.label = grp.label;
+                runItem.targetPath = grp.originalExePath;
+                runItem.resolvedExePath = grp.groupKey; // Store stable groupKey for animation matching
+                runItem.aumid = grp.aumid;
+                runItem.isRunning = true;
+                runItem.isExiting = false;
+                runItem.windows = grp.windows;
+                next.push_back(std::move(runItem));
+            } else {
+                // Keep closed item in-place temporarily so it plays a smooth shrink & fade-out animation
+                auto oldIt = oldRunningByKey.find(key);
+                if (oldIt != oldRunningByKey.end() && oldIt->second->enterProgress > 0.001f) {
+                    DockItem exiting = *oldIt->second;
+                    exiting.isExiting = true;
+                    exiting.isRunning = false;
+                    exiting.windows.clear();
+                    anyTransitionStarted = true;
+                    next.push_back(std::move(exiting));
+                }
+            }
+        }
+    } else {
+        runningOrder_.clear();
+    }
+
+    // 4. Built-in System Tray popup button
+    DockItem trayBtn;
+    trayBtn.kind = DockItemKind::TrayToggle;
+    trayBtn.label = L"系统托盘 (Alt+T)";
+    next.push_back(std::move(trayBtn));
+
+    // Carry over smooth animation states for matching items; trigger pop-in animation for newly opened running apps
+    for (auto& ni : next) {
+        if (ni.isExiting) continue;
+        bool matchedOld = false;
+        for (const auto& oi : displayItems_) {
+            if (ni.kind == oi.kind &&
+                ((ni.kind == DockItemKind::PinnedApp && ni.targetPath == oi.targetPath) ||
+                 (ni.kind == DockItemKind::RunningApp && ni.resolvedExePath == oi.resolvedExePath) ||
+                 (ni.kind == DockItemKind::StartMenu) ||
+                 (ni.kind == DockItemKind::TrayToggle))) {
+                ni.currentScale = oi.currentScale;
+                ni.enterProgress = oi.enterProgress;
+                ni.drawAlpha = oi.drawAlpha;
+                ni.bounceTime = oi.bounceTime;
+                ni.bounceOffset = oi.bounceOffset;
+                ni.bounceDuration = oi.bounceDuration;
+                ni.bounceHeight = oi.bounceHeight;
+                ni.bounceCount = oi.bounceCount;
+                matchedOld = true;
+                if (oi.isExiting) {
+                    anyTransitionStarted = true; // Re-opened mid-exit: smoothly expand back
+                }
+                break;
+            }
+        }
+        if (!matchedOld && initializedDisplay_ && ni.kind == DockItemKind::RunningApp) {
+            ni.enterProgress = 0.0f;
+            ni.drawAlpha = 0.0f;
+            anyTransitionStarted = true;
+        }
+    }
+
+    displayItems_ = std::move(next);
+    initializedDisplay_ = true;
+
+    SyncFlashingFlags();
+
+    if (anyTransitionStarted) {
+        StartAnimationLoop();
+    }
+}
+
+bool DockController::IsShowDesktopActive(HWND ignoreDockHwnd) {
+    // Locate the desktop shell window that owns SHELLDLL_DefView (Progman or a raised WorkerW)
+    HWND desktopHost = nullptr;
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        desktopHost = progman;
+    } else {
+        EnumWindows([](HWND h, LPARAM lParam) -> BOOL {
+            wchar_t cls[32] = {};
+            if (GetClassNameW(h, cls, 32) > 0 && wcscmp(cls, L"WorkerW") == 0) {
+                if (FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                    *reinterpret_cast<HWND*>(lParam) = h;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&desktopHost));
+    }
+
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        if (fg == desktopHost || fg == progman) return true;
+        wchar_t cls[64] = {};
+        if (GetClassNameW(fg, cls, 64) > 0 &&
+            (wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0)) {
+            return true;
+        }
+    }
+
+    if (!desktopHost) return false;
+
+    // During Win+D ("Show Desktop"), Windows raises desktopHost in Z-order ABOVE all normal user app windows.
+    // Walk top-to-bottom: if we hit desktopHost before hitting any non-minimized user app window, Show Desktop is active!
+    for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (h == desktopHost) {
+            return true;
+        }
+        if (h == ignoreDockHwnd) continue;
+        if (!IsWindowVisible(h) || IsIconic(h)) continue;
+        LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) continue;
+        if (WindowTracker::IsUserAppWindow(h, ignoreDockHwnd)) {
+            return false; // Found a visible normal app window above the desktop
+        }
+    }
+    return false;
+}
+
+void DockController::SyncFlashingFlags() {
+    HWND fg = GetForegroundWindow();
+    // Prune closed windows or whichever window the user just focused
+    for (auto it = flashingWindows_.begin(); it != flashingWindows_.end(); ) {
+        if (!IsWindow(*it) || *it == fg) {
+            it = flashingWindows_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    bool anyFlashing = false;
+    for (size_t i = 0; i < displayItems_.size(); ++i) {
+        auto& item = displayItems_[i];
+        bool flash = (static_cast<int>(i) == flashPreviewIndex_);
+        if (!flash && !flashingWindows_.empty() && !item.isExiting) {
+            for (HWND hw : item.windows) {
+                if (flashingWindows_.count(hw) > 0) {
+                    flash = true;
+                    break;
+                }
+            }
+        }
+        item.isFlashing = flash;
+        if (flash) anyFlashing = true;
+    }
+
+    if (anyFlashing) {
+        StartAnimationLoop();
+    }
+}
+
+void DockController::HandleShellHook(WPARAM wParam, LPARAM lParam) {
+    HWND target = reinterpret_cast<HWND>(lParam);
+    if (!target || target == window_.Handle()) return;
+
+    // HSHELL_FLASH == 0x8006 (HSHELL_REDRAW | HSHELL_HIGHBIT)
+    constexpr WPARAM kHshellFlash = 0x8006;
+    if (wParam == kHshellFlash) {
+        if (target != GetForegroundWindow() && IsWindow(target)) {
+            flashingWindows_.insert(target);
+            SyncFlashingFlags();
+            StepAnimationAndRender(true);
+        }
+    } else if (wParam == HSHELL_WINDOWACTIVATED ||
+               wParam == HSHELL_RUDEAPPACTIVATED ||
+               wParam == HSHELL_WINDOWDESTROYED) {
+        if (flashingWindows_.erase(target) > 0) {
+            SyncFlashingFlags();
+            StepAnimationAndRender(true);
+        }
+    }
+}
+
+void DockController::UpdateDragReorder(float xDip) {
+    if (!isDraggingPinned_ || dragCandidateIndex_ < 0 ||
+        dragCandidateIndex_ >= static_cast<int>(config_.pinnedItems.size()) ||
+        dragCandidateIndex_ >= static_cast<int>(displayItems_.size())) {
+        return;
+    }
+
+    dragCurrentXDip_ = xDip;
+    const int pinnedCount = static_cast<int>(config_.pinnedItems.size());
+
+    // Swap left if cursor crosses previous pinned icon's center
+    while (dragCandidateIndex_ > 0) {
+        const auto& prev = displayItems_[dragCandidateIndex_ - 1];
+        float prevCenter = prev.drawX + prev.drawSize * 0.5f;
+        if (dragCurrentXDip_ < prevCenter) {
+            std::swap(config_.pinnedItems[dragCandidateIndex_], config_.pinnedItems[dragCandidateIndex_ - 1]);
+            std::swap(displayItems_[dragCandidateIndex_], displayItems_[dragCandidateIndex_ - 1]);
+            --dragCandidateIndex_;
+            animator_.Update(displayItems_, config_, winWidthDip_, baselineYDip_, false, -1000.0f, 0.016f);
+        } else {
+            break;
+        }
+    }
+
+    // Swap right if cursor crosses next pinned icon's center
+    while (dragCandidateIndex_ + 1 < pinnedCount &&
+           dragCandidateIndex_ + 1 < static_cast<int>(displayItems_.size())) {
+        const auto& next = displayItems_[dragCandidateIndex_ + 1];
+        float nextCenter = next.drawX + next.drawSize * 0.5f;
+        if (dragCurrentXDip_ > nextCenter) {
+            std::swap(config_.pinnedItems[dragCandidateIndex_], config_.pinnedItems[dragCandidateIndex_ + 1]);
+            std::swap(displayItems_[dragCandidateIndex_], displayItems_[dragCandidateIndex_ + 1]);
+            ++dragCandidateIndex_;
+            animator_.Update(displayItems_, config_, winWidthDip_, baselineYDip_, false, -1000.0f, 0.016f);
+        } else {
+            break;
+        }
+    }
+
+    StepAnimationAndRender(true);
+}
+
+void DockController::EndDragReorder(bool commit) {
+    if (!isDraggingPinned_) {
+        dragCandidateIndex_ = -1;
+        return;
+    }
+    if (GetCapture() == window_.Handle()) {
+        ReleaseCapture();
+    }
+    isDraggingPinned_ = false;
+    dragCandidateIndex_ = -1;
+    if (commit) {
+        configMgr_->Save(config_);
+    }
+    StepAnimationAndRender(true);
+}
+
+void DockController::RecalculateWindowGeometry(bool forceRender, bool forceResize) {
+    MonitorInfoData newMon = MonitorManager::GetTargetMonitor(config_.monitorIndex);
+    bool monChanged = (newMon.handle != monitor_.handle) ||
+                      (newMon.dpi != monitor_.dpi) ||
+                      (newMon.monitorRect.left != monitor_.monitorRect.left) ||
+                      (newMon.monitorRect.right != monitor_.monitorRect.right) ||
+                      (newMon.monitorRect.bottom != monitor_.monitorRect.bottom);
+    monitor_ = newMon;
+
+    float visibleReflDip = config_.showReflection ? std::min(13.0f, config_.iconSize * config_.reflectionRatio) : 6.0f;
+    float desiredHeightDip = config_.magnifiedSize + 18.0f + visibleReflDip;
+    baselineYDip_ = config_.magnifiedSize + 16.0f;
+
+    float neededW = AnimationEngine::ComputeMaxWidthDip(displayItems_, config_);
+    float maxScreenDip = static_cast<float>(monitor_.monitorRect.right - monitor_.monitorRect.left) / monitor_.scale;
+
+    // Keep generous horizontal transparent headroom (+280 DIP) so adding/removing running apps
+    // NEVER triggers window Resize / MoveAndResize / IconCache rebuild -> zero frame jitter!
+    bool needWidthGrow = (neededW > winWidthDip_ - 20.0f) && (winWidthDip_ < maxScreenDip - 1.0f);
+    bool needHeightChange = std::abs(desiredHeightDip - winHeightDip_) > 0.5f;
+
+    if (!forceResize && !monChanged && !needWidthGrow && !needHeightChange) {
+        if (forceRender) {
+            StepAnimationAndRender(true);
+        }
+        return;
+    }
+
+    winHeightDip_ = desiredHeightDip;
+    float paddedW = std::max(neededW + 280.0f, 1100.0f);
+    winWidthDip_ = std::min(paddedW, maxScreenDip);
+
+    int wPx = std::max(1, static_cast<int>(std::ceil(winWidthDip_ * monitor_.scale)));
+    int hPx = std::max(1, static_cast<int>(std::ceil(winHeightDip_ * monitor_.scale)));
+    int monW = monitor_.monitorRect.right - monitor_.monitorRect.left;
+
+    int offsetX = static_cast<int>(std::round(monW * (config_.xOffsetPercent / 100.0f) * 0.5f));
+    int xPx = monitor_.monitorRect.left + (monW - wPx) / 2 + offsetX;
+    xPx = std::clamp(xPx, static_cast<int>(monitor_.monitorRect.left),
+                     std::max(static_cast<int>(monitor_.monitorRect.left), static_cast<int>(monitor_.monitorRect.right) - wPx));
+
+    // When the Windows taskbar is visibly shown (and not just peeking) on the SAME monitor,
+    // sit cleanly above its actual top edge; when hidden, sit flush against the physical bottom edge.
+    int anchorBottom = monitor_.monitorRect.bottom;
+    HWND trayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (monitor_.isPrimary && !config_.hideSystemTaskbar && !taskbar_.IsPeeking() &&
+        trayHwnd && IsWindowVisible(trayHwnd)) {
+        RECT trayRc = {};
+        if (GetWindowRect(trayHwnd, &trayRc) &&
+            trayRc.top > monitor_.monitorRect.top + 100 &&
+            trayRc.top < monitor_.monitorRect.bottom) {
+            anchorBottom = trayRc.top;
+        }
+    }
+    int yPx = anchorBottom - hPx - config_.bottomEdgeOffset;
+
+    bool shouldBeTopMost = temporarilySummoned_ || showingOnDesktop_;
+    window_.MoveAndResize(xPx, yPx, wPx, hPx, shouldBeTopMost);
+    renderer_.Resize(static_cast<UINT>(wPx), static_cast<UINT>(hPx), monitor_.dpi);
+    edgeHide_.UpdateMonitorRect(monitor_.monitorRect);
+
+    if (forceRender) {
+        StepAnimationAndRender(true);
+    }
+}
+
+void DockController::StartAnimationLoop() {
+    if (animRunning_ || !window_.Handle()) return;
+    animRunning_ = true;
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    lastAnimQpc_ = now.QuadPart;
+    SetTimer(window_.Handle(), kAnimTimerId, 10, nullptr);
+}
+
+void DockController::StopAnimationLoop() {
+    if (!animRunning_) return;
+    animRunning_ = false;
+    if (window_.Handle()) {
+        KillTimer(window_.Handle(), kAnimTimerId);
+    }
+}
+
+void DockController::StepAnimationAndRender(bool forceRender) {
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    float dt = 0.016f;
+    if (lastAnimQpc_ > 0 && perfFreq_ > 0) {
+        dt = static_cast<float>(now.QuadPart - lastAnimQpc_) / static_cast<float>(perfFreq_);
+    }
+    lastAnimQpc_ = now.QuadPart;
+
+    bool stillAnimating = animator_.Update(
+        displayItems_, config_, winWidthDip_, baselineYDip_,
+        mouseInside_, mouseXDip_, dt);
+
+    // Purge any closed running apps whose exit animation has finished
+    bool purgedExited = false;
+    for (auto it = displayItems_.begin(); it != displayItems_.end(); ) {
+        if (it->isExiting && it->enterProgress <= 0.001f) {
+            std::wstring key = it->resolvedExePath;
+            runningOrder_.erase(std::remove(runningOrder_.begin(), runningOrder_.end(), key), runningOrder_.end());
+            it = displayItems_.erase(it);
+            purgedExited = true;
+        } else {
+            ++it;
+        }
+    }
+    if (purgedExited) {
+        stillAnimating = animator_.Update(
+            displayItems_, config_, winWidthDip_, baselineYDip_,
+            mouseInside_, mouseXDip_, 0.001f);
+    }
+
+    hoveredIndex_ = mouseInside_ ? AnimationEngine::HitTest(displayItems_, mouseXDip_, mouseYDip_) : -1;
+
+    if (forceRender || stillAnimating || mouseInside_ || purgedExited || isDraggingPinned_) {
+        renderer_.Render(
+            displayItems_, config_, baselineYDip_, hoveredIndex_, taskbar_.IsPeeking(),
+            isDraggingPinned_ ? dragCandidateIndex_ : -1, dragCurrentXDip_);
+    }
+
+    if (!stillAnimating && !isDraggingPinned_) {
+        StopAnimationLoop();
+    }
+}
+
+void DockController::UpdateAutoHideState() {
+    if (!window_.Handle()) return;
+
+    bool showDesktop = config_.keepVisibleOnShowDesktop && IsShowDesktopActive(window_.Handle());
+
+    if (showDesktop) {
+        // Win+D raises WorkerW above all non-topmost windows; elevate Dock to HWND_TOPMOST
+        // while viewing desktop so it stays crisp and visible on top of the wallpaper!
+        showingOnDesktop_ = true;
+        autoHidden_ = false;
+        temporarilySummoned_ = false;
+        edgeHide_.SetTriggerActive(false);
+        window_.SetVisible(true, true);
+        StepAnimationAndRender(true);
+        return;
+    }
+
+    showingOnDesktop_ = false;
+
+    bool hasMaximized = config_.autoHideOnMaximized &&
+                        windowTracker_.HasMaximizedWindowOnMonitor(monitor_.handle);
+
+    if (hasMaximized && !temporarilySummoned_ && !mouseInside_) {
+        if (!autoHidden_) {
+            autoHidden_ = true;
+            StopAnimationLoop();
+            window_.SetVisible(false, false);
+            edgeHide_.SetTriggerActive(true);
+        }
+    } else if (!hasMaximized) {
+        temporarilySummoned_ = false;
+        if (autoHidden_ || !window_.IsVisible()) {
+            autoHidden_ = false;
+            edgeHide_.SetTriggerActive(false);
+            window_.SetVisible(true, false);
+            StepAnimationAndRender(true);
+        } else {
+            // Return to normal Z-order when leaving Show Desktop with non-maximized windows
+            SetWindowPos(window_.Handle(), HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+void DockController::SummonFromEdge() {
+    if (!window_.Handle()) return;
+    autoHidden_ = false;
+    temporarilySummoned_ = true;
+    edgeHide_.SetTriggerActive(false);
+    window_.SetVisible(true, true);
+    StepAnimationAndRender(true);
+    // If cursor doesn't enter Dock within 1.8s, hide it back
+    SetTimer(window_.Handle(), kSummonHideTimerId, 1800, nullptr);
+}
+
+POINT DockController::GetTrayButtonAnchorScreenPt() const {
+    POINT pt = {};
+    if (window_.Handle()) {
+        for (const auto& item : displayItems_) {
+            if (item.kind == DockItemKind::TrayToggle) {
+                pt.x = static_cast<LONG>(std::round((item.drawX + item.drawSize * 0.5f) * monitor_.scale));
+                pt.y = static_cast<LONG>(std::round(item.drawY * monitor_.scale));
+                ClientToScreen(window_.Handle(), &pt);
+                return pt;
+            }
+        }
+        RECT rc = {};
+        if (GetWindowRect(window_.Handle(), &rc)) {
+            pt.x = rc.right - 24;
+            pt.y = rc.top;
+            return pt;
+        }
+    }
+    pt.x = monitor_.monitorRect.right - 140;
+    pt.y = monitor_.monitorRect.bottom - 60;
+    return pt;
+}
+
+POINT DockController::GetItemTopCenterScreenPt(int itemIndex) const {
+    POINT pt = {};
+    if (window_.Handle() && itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size())) {
+        const auto& item = displayItems_[itemIndex];
+        pt.x = static_cast<LONG>(std::round((item.drawX + item.drawSize * 0.5f) * monitor_.scale));
+        pt.y = static_cast<LONG>(std::round(item.drawY * monitor_.scale));
+        ClientToScreen(window_.Handle(), &pt);
+        return pt;
+    }
+    return GetTrayButtonAnchorScreenPt();
+}
+
+void DockController::ShowPreviewForItem(int itemIndex) {
+    if (!config_.showWindowPreview || isDraggingPinned_ || taskbar_.IsPeeking()) return;
+    if (itemIndex < 0 || itemIndex >= static_cast<int>(displayItems_.size())) {
+        previewPopup_.Hide();
+        previewActiveIndex_ = -1;
+        return;
+    }
+    const auto& item = displayItems_[itemIndex];
+    if (item.isExiting || item.windows.empty()) {
+        previewPopup_.Hide();
+        previewActiveIndex_ = -1;
+        return;
+    }
+
+    POINT anchor = GetItemTopCenterScreenPt(itemIndex);
+    previewPopup_.ShowForWindows(item.windows, anchor, monitor_.monitorRect, monitor_.scale);
+    previewActiveIndex_ = previewPopup_.IsVisible() ? itemIndex : -1;
+}
+
+void DockController::TriggerFlashPreview(int previewItemIndex) {
+    if (displayItems_.empty()) return;
+    int idx = previewItemIndex;
+    if (idx < 0 || idx >= static_cast<int>(displayItems_.size()) ||
+        displayItems_[idx].kind == DockItemKind::Separator) {
+        idx = (displayItems_.size() > 1) ? 1 : 0;
+    }
+    flashPreviewIndex_ = idx;
+    SyncFlashingFlags();
+    SetTimer(window_.Handle(), kFlashPreviewTimerId, 3000, nullptr);
+    StepAnimationAndRender(true);
+}
+
+void DockController::PickCustomFlashColor(int previewItemIndex) {
+    static COLORREF customPalette[16] = {
+        RGB(255, 173, 51), RGB(56, 189, 248), RGB(34, 197, 94), RGB(244, 114, 182),
+        RGB(167, 139, 250), RGB(255, 255, 255), RGB(239, 68, 68), RGB(250, 204, 21),
+        RGB(45, 212, 191), RGB(99, 102, 241), RGB(251, 146, 60), RGB(192, 132, 252),
+        RGB(74, 222, 128), RGB(96, 165, 250), RGB(248, 113, 113), RGB(226, 232, 240)
+    };
+    unsigned int r = 255, g = 173, b = 51;
+    if (config_.flashColor.size() == 7 && config_.flashColor[0] == '#') {
+        sscanf_s(config_.flashColor.c_str() + 1, "%02x%02x%02x", &r, &g, &b);
+    }
+    CHOOSECOLORW cc = {};
+    cc.lStructSize = sizeof(cc);
+    cc.hwndOwner = settingsWindow_.IsOpen() ? nullptr : window_.Handle();
+    cc.lpCustColors = customPalette;
+    cc.rgbResult = RGB(r, g, b);
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (ChooseColorW(&cc)) {
+        char buf[16] = {};
+        sprintf_s(buf, "#%02X%02X%02X",
+                  static_cast<unsigned>(GetRValue(cc.rgbResult)),
+                  static_cast<unsigned>(GetGValue(cc.rgbResult)),
+                  static_cast<unsigned>(GetBValue(cc.rgbResult)));
+        config_.flashColor = buf;
+        configMgr_->Save(config_);
+        TriggerFlashPreview(previewItemIndex);
+        settingsWindow_.RefreshFromConfig();
+    }
+}
+
+void DockController::OpenSettingsWindow() {
+    previewPopup_.Hide();
+    previewActiveIndex_ = -1;
+
+    SettingsWindow::Callbacks cb;
+    cb.onConfigChanged = [this](bool needGeometryResize) {
+        configMgr_->Save(config_);
+        if (needGeometryResize) {
+            RecalculateWindowGeometry(true, true);
+        } else {
+            StepAnimationAndRender(true);
+        }
+        UpdateAutoHideState();
+    };
+    cb.onTaskbarHideToggled = [this](bool hideTaskbar) {
+        config_.hideSystemTaskbar = hideTaskbar;
+        taskbar_.SetHideTaskbarEnabled(config_.hideSystemTaskbar);
+        configMgr_->Save(config_);
+        RecalculateWindowGeometry(true, true);
+    };
+    cb.onPickFlashColor = [this]() {
+        PickCustomFlashColor(1);
+    };
+    cb.onPreviewFlash = [this]() {
+        TriggerFlashPreview(1);
+    };
+    cb.onOpenConfigFile = [this]() {
+        ShellExecuteW(nullptr, L"open", configMgr_->GetConfigPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    };
+
+    settingsWindow_.Show(hInst_, &config_, std::move(cb));
+}
+
+void DockController::HandleLeftClick(int itemIndex) {
+    previewPopup_.Hide();
+    previewActiveIndex_ = -1;
+    KillTimer(window_.Handle(), kPreviewHoverTimerId);
+
+    if (itemIndex < 0 || itemIndex >= static_cast<int>(displayItems_.size())) return;
+    DockItem& item = displayItems_[itemIndex];
+
+    if (item.kind == DockItemKind::TrayToggle) {
+        AnimationEngine::TriggerBounce(item, false);
+        StartAnimationLoop();
+        POINT anchor = GetTrayButtonAnchorScreenPt();
+        taskbar_.ToggleTrayPopup(anchor, config_.trayAutoRehideMs);
+        if (taskbar_.IsPeeking()) {
+            SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
+        } else {
+            // Keep timer running briefly if tooltip cleanup ticks are pending after closing popup
+            SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
+        }
+        StepAnimationAndRender(true);
+        return;
+    }
+
+    bool launchedNew = Launcher::ActivateOrLaunch(item, config_.singleInstanceLaunch);
+    AnimationEngine::TriggerBounce(item, launchedNew);
+    StartAnimationLoop();
+    StepAnimationAndRender(true);
+
+    if (temporarilySummoned_) {
+        SetTimer(window_.Handle(), kSummonHideTimerId, 450, nullptr);
+    }
+}
+
+void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
+    previewPopup_.Hide();
+    previewActiveIndex_ = -1;
+    KillTimer(window_.Handle(), kPreviewHoverTimerId);
+
+    const DockItem* target = (itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size()))
+                                 ? &displayItems_[itemIndex]
+                                 : nullptr;
+
+    UINT cmd = ContextMenu::Show(window_.Handle(), screenPt, target, config_);
+    if (cmd == 0) return;
+
+    switch (cmd) {
+        case IDM_ITEM_OPEN:
+            HandleLeftClick(itemIndex);
+            break;
+        case IDM_ITEM_RUN_ADMIN:
+            if (target) {
+                Launcher::LaunchNewInstance(*target, true);
+                AnimationEngine::TriggerBounce(displayItems_[itemIndex]);
+                StartAnimationLoop();
+            }
+            break;
+        case IDM_ITEM_REMOVE:
+            if (target && target->kind == DockItemKind::PinnedApp && !config_.lockIcons) {
+                auto& pinned = config_.pinnedItems;
+                auto it = std::find_if(pinned.begin(), pinned.end(), [&](const DockItem& p) {
+                    return p.kind == DockItemKind::PinnedApp && p.targetPath == target->targetPath;
+                });
+                if (it != pinned.end()) {
+                    pinned.erase(it);
+                    configMgr_->Save(config_);
+                    RebuildDisplayItems();
+                    RecalculateWindowGeometry(true);
+                }
+            }
+            break;
+        case IDM_TRAY_POPUP: {
+            POINT anchor = GetTrayButtonAnchorScreenPt();
+            taskbar_.ToggleTrayPopup(anchor, config_.trayAutoRehideMs);
+            if (taskbar_.IsPeeking()) {
+                SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
+            }
+            StepAnimationAndRender(true);
+            break;
+        }
+        case IDM_TRAY_PEEK:
+            taskbar_.TriggerTrayPeek(config_.trayAutoRehideMs);
+            if (taskbar_.IsPeeking()) {
+                SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
+            }
+            StepAnimationAndRender(true);
+            break;
+        case IDM_OPEN_SETTINGS:
+            OpenSettingsWindow();
+            break;
+        case IDM_TOGGLE_AUTOSTART:
+            SetAutoStartEnabled(!IsAutoStartEnabled());
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_HIDE_TASKBAR:
+            config_.hideSystemTaskbar = !config_.hideSystemTaskbar;
+            taskbar_.SetHideTaskbarEnabled(config_.hideSystemTaskbar);
+            configMgr_->Save(config_);
+            RecalculateWindowGeometry(true, true);
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_AUTOHIDE_MAX:
+            config_.autoHideOnMaximized = !config_.autoHideOnMaximized;
+            configMgr_->Save(config_);
+            UpdateAutoHideState();
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_WINDOW_PREVIEW:
+            config_.showWindowPreview = !config_.showWindowPreview;
+            if (!config_.showWindowPreview) {
+                previewPopup_.Hide();
+                previewActiveIndex_ = -1;
+            }
+            configMgr_->Save(config_);
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_BACKGROUND:
+            config_.showBackground = !config_.showBackground;
+            configMgr_->Save(config_);
+            StepAnimationAndRender(true);
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_REFLECTION:
+            config_.showReflection = !config_.showReflection;
+            configMgr_->Save(config_);
+            RecalculateWindowGeometry(true, true);
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_LOCK_ICONS:
+            config_.lockIcons = !config_.lockIcons;
+            configMgr_->Save(config_);
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_FLASH_COLOR_AMBER:
+        case IDM_FLASH_COLOR_CYAN:
+        case IDM_FLASH_COLOR_GREEN:
+        case IDM_FLASH_COLOR_PINK:
+        case IDM_FLASH_COLOR_PURPLE:
+        case IDM_FLASH_COLOR_WHITE: {
+            const char* hex = "#FFAD33";
+            if (cmd == IDM_FLASH_COLOR_CYAN) hex = "#38BDF8";
+            else if (cmd == IDM_FLASH_COLOR_GREEN) hex = "#22C55E";
+            else if (cmd == IDM_FLASH_COLOR_PINK) hex = "#F472B6";
+            else if (cmd == IDM_FLASH_COLOR_PURPLE) hex = "#A78BFA";
+            else if (cmd == IDM_FLASH_COLOR_WHITE) hex = "#FFFFFF";
+            config_.flashColor = hex;
+            configMgr_->Save(config_);
+            TriggerFlashPreview(itemIndex);
+            settingsWindow_.RefreshFromConfig();
+            break;
+        }
+        case IDM_FLASH_COLOR_CUSTOM:
+            PickCustomFlashColor(itemIndex);
+            break;
+        case IDM_FLASH_PREVIEW:
+            TriggerFlashPreview(itemIndex);
+            break;
+        case IDM_IMPORT_NEXUS:
+            if (configMgr_->ImportFromNexusRegistry(config_)) {
+                configMgr_->Save(config_);
+                renderer_.GetIconCache().Clear();
+                RebuildDisplayItems();
+                RecalculateWindowGeometry(true);
+            }
+            break;
+        case IDM_OPEN_CONFIG:
+            ShellExecuteW(nullptr, L"open", configMgr_->GetConfigPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        case IDM_EXIT:
+            PostQuitMessage(0);
+            break;
+        default:
+            break;
+    }
+}
+
+void DockController::HandleDropFiles(HDROP hDrop) {
+    if (config_.lockIcons) {
+        DragFinish(hDrop);
+        return;
+    }
+
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    bool added = false;
+    for (UINT i = 0; i < count; ++i) {
+        wchar_t path[MAX_PATH * 2] = {};
+        if (DragQueryFileW(hDrop, i, path, MAX_PATH * 2) == 0) continue;
+
+        std::wstring wpath(path);
+        std::wstring lower = NormalizePathLower(wpath);
+        const wchar_t* fname = PathFindFileNameW(wpath.c_str());
+        std::wstring label = fname ? fname : L"App";
+        size_t dot = label.rfind(L'.');
+        if (dot != std::wstring::npos) label.resize(dot);
+
+        DockItem item;
+        item.kind = DockItemKind::PinnedApp;
+        item.label = label;
+        item.targetPath = wpath;
+        if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".lnk") {
+            ShortcutInfo info;
+            if (ResolveShortcut(wpath, info)) {
+                item.resolvedExePath = NormalizePathLower(info.targetPath);
+                item.arguments = info.arguments;
+                item.workingDir = info.workingDir;
+            } else {
+                item.resolvedExePath = lower;
+            }
+        } else {
+            item.resolvedExePath = lower;
+        }
+
+        config_.pinnedItems.push_back(std::move(item));
+        added = true;
+    }
+    DragFinish(hDrop);
+
+    if (added) {
+        configMgr_->Save(config_);
+        RebuildDisplayItems();
+        RecalculateWindowGeometry(true);
+    }
+}
+
+LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, bool& handled) {
+    if (window_.ShellHookMessage() != 0 && msg == window_.ShellHookMessage()) {
+        HandleShellHook(wParam, lParam);
+        handled = true;
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_NCHITTEST: {
+            // Make empty transparent padding click-through so background windows remain clickable
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            float xDip = static_cast<float>(pt.x) / monitor_.scale;
+            float yDip = static_cast<float>(pt.y) / monitor_.scale;
+
+            handled = true;
+            if (!displayItems_.empty()) {
+                float minX = displayItems_.front().drawX - 10.0f;
+                float maxX = displayItems_.back().drawX + displayItems_.back().drawSize + 10.0f;
+                float topY = baselineYDip_ - config_.magnifiedSize - 8.0f;
+                float botY = winHeightDip_;
+                if (xDip >= minX && xDip <= maxX && yDip >= topY && yDip <= botY) {
+                    return HTCLIENT;
+                }
+            }
+            return HTTRANSPARENT;
+        }
+        case WM_MOUSEACTIVATE:
+            handled = true;
+            return MA_NOACTIVATE;
+
+        case WM_MOUSEMOVE: {
+            float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / monitor_.scale;
+            float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / monitor_.scale;
+            mouseXDip_ = xDip;
+            mouseYDip_ = yDip;
+
+            if ((wParam & MK_LBUTTON) && dragCandidateIndex_ >= 0 && !config_.lockIcons) {
+                if (!isDraggingPinned_ && std::abs(xDip - dragStartXDip_) >= 8.0f) {
+                    isDraggingPinned_ = true;
+                    SetCapture(hwnd);
+                }
+                if (isDraggingPinned_) {
+                    UpdateDragReorder(xDip);
+                    handled = true;
+                    return 0;
+                }
+            }
+
+            if (!mouseInside_) {
+                mouseInside_ = true;
+                KillTimer(hwnd, kSummonHideTimerId);
+                TRACKMOUSEEVENT tme = {};
+                tme.cbSize = sizeof(tme);
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+            }
+            StartAnimationLoop();
+            // Throttle synchronous redraws on high-polling-rate mice (~120Hz cap) to prevent queue lag
+            LARGE_INTEGER now = {};
+            QueryPerformanceCounter(&now);
+            double elapsedMs = (perfFreq_ > 0 && lastAnimQpc_ > 0)
+                                   ? (static_cast<double>(now.QuadPart - lastAnimQpc_) * 1000.0 / static_cast<double>(perfFreq_))
+                                   : 16.0;
+            if (elapsedMs >= 8.0) {
+                StepAnimationAndRender(true);
+            }
+
+            // Live DWM window preview scheduling when hovering over running apps
+            if (config_.showWindowPreview && !taskbar_.IsPeeking()) {
+                int hitIdx = AnimationEngine::HitTest(displayItems_, xDip, yDip);
+                if (hitIdx != previewHoverIndex_) {
+                    previewHoverIndex_ = hitIdx;
+                    KillTimer(hwnd, kPreviewHoverTimerId);
+                    KillTimer(hwnd, kPreviewHideTimerId);
+                    if (hitIdx >= 0 && hitIdx < static_cast<int>(displayItems_.size()) &&
+                        !displayItems_[hitIdx].windows.empty() && !displayItems_[hitIdx].isExiting) {
+                        if (previewPopup_.IsVisible()) {
+                            // Already open: switch smoothly to the newly hovered running app
+                            ShowPreviewForItem(hitIdx);
+                        } else {
+                            SetTimer(hwnd, kPreviewHoverTimerId, 360, nullptr);
+                        }
+                    } else if (previewPopup_.IsVisible()) {
+                        SetTimer(hwnd, kPreviewHideTimerId, 240, nullptr);
+                    }
+                }
+            }
+            handled = true;
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            if (isDraggingPinned_) {
+                handled = true;
+                return 0;
+            }
+            mouseInside_ = false;
+            mouseXDip_ = -1000.0f;
+            mouseYDip_ = -1000.0f;
+            hoveredIndex_ = -1;
+            previewHoverIndex_ = -1;
+            KillTimer(hwnd, kPreviewHoverTimerId);
+            if (previewPopup_.IsVisible()) {
+                SetTimer(hwnd, kPreviewHideTimerId, 240, nullptr);
+            }
+            StartAnimationLoop();
+            if (temporarilySummoned_) {
+                SetTimer(hwnd, kSummonHideTimerId, 380, nullptr);
+            }
+            handled = true;
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / monitor_.scale;
+            float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / monitor_.scale;
+            int idx = AnimationEngine::HitTest(displayItems_, xDip, yDip);
+            if (!config_.lockIcons && idx >= 0 && idx < static_cast<int>(config_.pinnedItems.size())) {
+                dragCandidateIndex_ = idx;
+                dragStartXDip_ = xDip;
+                dragCurrentXDip_ = xDip;
+                isDraggingPinned_ = false;
+            } else {
+                dragCandidateIndex_ = -1;
+                isDraggingPinned_ = false;
+            }
+            handled = true;
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            if (isDraggingPinned_) {
+                EndDragReorder(true);
+                handled = true;
+                return 0;
+            }
+            dragCandidateIndex_ = -1;
+            float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / monitor_.scale;
+            float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / monitor_.scale;
+            int idx = AnimationEngine::HitTest(displayItems_, xDip, yDip);
+            if (idx >= 0) {
+                HandleLeftClick(idx);
+            }
+            handled = true;
+            return 0;
+        }
+        case WM_CAPTURECHANGED: {
+            if (isDraggingPinned_) {
+                EndDragReorder(true);
+            }
+            handled = true;
+            return 0;
+        }
+        case WM_RBUTTONUP: {
+            float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / monitor_.scale;
+            float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / monitor_.scale;
+            int idx = AnimationEngine::HitTest(displayItems_, xDip, yDip);
+            POINT screenPt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ClientToScreen(hwnd, &screenPt);
+            HandleContextMenu(screenPt, idx);
+            handled = true;
+            return 0;
+        }
+        case WM_DROPFILES: {
+            HandleDropFiles(reinterpret_cast<HDROP>(wParam));
+            handled = true;
+            return 0;
+        }
+        case WM_HOTKEY: {
+            if (wParam == HotkeyManager::kHotkeyTrayPeek) {
+                POINT anchor = GetTrayButtonAnchorScreenPt();
+                taskbar_.ToggleTrayPopup(anchor, config_.trayAutoRehideMs);
+                SetTimer(hwnd, kTrayPeekTimerId, 150, nullptr);
+                StepAnimationAndRender(true);
+            }
+            handled = true;
+            return 0;
+        }
+        case WM_TIMER: {
+            if (wParam == kAnimTimerId) {
+                StepAnimationAndRender(false);
+                handled = true;
+                return 0;
+            }
+            if (wParam == kWindowDebounceTimerId) {
+                KillTimer(hwnd, kWindowDebounceTimerId);
+                taskbar_.EnforceHiddenIfEnabled();
+                if (temporarilySummoned_ && !mouseInside_ && !previewPopup_.IsCursorInside() && !taskbar_.IsPeeking()) {
+                    temporarilySummoned_ = false;
+                }
+                RebuildDisplayItems();
+                // Do not resize window on normal app open/close (pre-allocated transparent headroom prevents jitter)
+                RecalculateWindowGeometry(true, false);
+                UpdateAutoHideState();
+                handled = true;
+                return 0;
+            }
+            if (wParam == kTrayPeekTimerId) {
+                if (!taskbar_.UpdatePeekState()) {
+                    KillTimer(hwnd, kTrayPeekTimerId);
+                    StepAnimationAndRender(true);
+                }
+                handled = true;
+                return 0;
+            }
+            if (wParam == kSummonHideTimerId) {
+                KillTimer(hwnd, kSummonHideTimerId);
+                if (!mouseInside_ && !taskbar_.IsPeeking() && !previewPopup_.IsCursorInside()) {
+                    temporarilySummoned_ = false;
+                    previewPopup_.Hide();
+                    previewActiveIndex_ = -1;
+                    UpdateAutoHideState();
+                }
+                handled = true;
+                return 0;
+            }
+            if (wParam == kFlashPreviewTimerId) {
+                KillTimer(hwnd, kFlashPreviewTimerId);
+                flashPreviewIndex_ = -1;
+                SyncFlashingFlags();
+                StepAnimationAndRender(true);
+                handled = true;
+                return 0;
+            }
+            if (wParam == kPreviewHoverTimerId) {
+                KillTimer(hwnd, kPreviewHoverTimerId);
+                if (mouseInside_ && previewHoverIndex_ >= 0 && !isDraggingPinned_) {
+                    ShowPreviewForItem(previewHoverIndex_);
+                }
+                handled = true;
+                return 0;
+            }
+            if (wParam == kPreviewHideTimerId) {
+                KillTimer(hwnd, kPreviewHideTimerId);
+                if (!previewPopup_.IsCursorInside()) {
+                    if (!mouseInside_ || previewHoverIndex_ != previewActiveIndex_) {
+                        previewPopup_.Hide();
+                        previewActiveIndex_ = -1;
+                        if (temporarilySummoned_ && !mouseInside_) {
+                            SetTimer(hwnd, kSummonHideTimerId, 260, nullptr);
+                        }
+                    }
+                }
+                handled = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED: {
+            RecalculateWindowGeometry(true);
+            handled = true;
+            return 0;
+        }
+        case WM_QUERYENDSESSION:
+        case WM_ENDSESSION:
+            taskbar_.RestoreTaskbar();
+            break;
+        case WM_DESTROY:
+            StopAnimationLoop();
+            taskbar_.RestoreTaskbar();
+            PostQuitMessage(0);
+            handled = true;
+            return 0;
+        default:
+            break;
+    }
+    return 0;
+}
+
+} // namespace litedock

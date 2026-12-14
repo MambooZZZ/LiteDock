@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+out/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.log
+
+# Visual Studio / CMake user files
+.vs/
+*.sln
+*.vcxproj*
+*.user
+CMakeUserPresets.json
+
+# Local runtime config (contains machine-specific app paths)
+config.json
+LiteDock.log
