@@ -15,8 +15,8 @@ struct DockConfig {
     bool showReflection = true;
     bool showBackground = false;      // Minimalist transparent look by default
     float backgroundAlpha = 0.28f;    // Used when showBackground == true
-    std::string flashColor = "#FFAD33"; // Custom #RRGGBB alert glow color for HSHELL_FLASH
-    float xOffsetPercent = -4.0f;     // Horizontal offset % from center
+    std::string flashColor = "#38BDF8"; // Custom #RRGGBB alert glow color for HSHELL_FLASH
+    float xOffsetPercent = 0.0f;      // Horizontal offset % from center (0 = true center)
     int bottomEdgeOffset = 0;         // Extra vertical offset from bottom (px)
 
     // Behavior

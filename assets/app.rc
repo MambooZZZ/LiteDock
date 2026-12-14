@@ -1,4 +1,41 @@
 #include <winresrc.h>
 
+// Application icon (resource ID 101)
+101 ICON "LiteDock.ico"
+
 // Application manifest (Per-Monitor V2 DPI)
 1 RT_MANIFEST "app.manifest"
+
+// Version information shown in Windows File Properties -> Details
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+FILEFLAGS 0x1L
+#else
+FILEFLAGS 0x0L
+#endif
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "MambooZZZ\0"
+            VALUE "FileDescription", "LiteDock - Lightweight Native Windows 11 Desktop Dock\0"
+            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "InternalName", "LiteDock\0"
+            VALUE "LegalCopyright", "Copyright (c) 2026 MambooZZZ (MIT License)\0"
+            VALUE "OriginalFilename", "LiteDock.exe\0"
+            VALUE "ProductName", "LiteDock\0"
+            VALUE "ProductVersion", "1.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

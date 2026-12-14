@@ -65,7 +65,11 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
     }
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, IDM_IMPORT_NEXUS, L"重新从 Nexus 导入固定图标");
+    HKEY nexusKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\WinSTEP2000\\NeXuS\\Docks", 0, KEY_READ, &nexusKey) == ERROR_SUCCESS) {
+        RegCloseKey(nexusKey);
+        AppendMenuW(menu, MF_STRING, IDM_IMPORT_NEXUS, L"重新从 Nexus 导入固定图标");
+    }
     AppendMenuW(menu, MF_STRING, IDM_OPEN_CONFIG, L"打开配置文件 (config.json)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出 LiteDock (恢复系统任务栏)");

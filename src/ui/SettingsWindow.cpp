@@ -42,6 +42,8 @@ void SettingsWindow::Show(HINSTANCE hInst, DockConfig* config, Callbacks callbac
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst_;
+    wc.hIcon = LoadIconW(hInst_, MAKEINTRESOURCEW(101));
+    wc.hIconSm = LoadIconW(hInst_, MAKEINTRESOURCEW(101));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
     wc.lpszClassName = kSettingsClassName;

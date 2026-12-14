@@ -118,7 +118,7 @@ bool ConfigManager::Load(DockConfig& config) {
     if (auto* v = root.Find("flashColor"); v && v->IsString() && !v->AsString().empty()) {
         config.flashColor = v->AsString();
     }
-    if (auto* v = root.Find("xOffsetPercent")) config.xOffsetPercent = static_cast<float>(v->AsDouble(-4.0));
+    if (auto* v = root.Find("xOffsetPercent")) config.xOffsetPercent = static_cast<float>(v->AsDouble(0.0));
     if (auto* v = root.Find("bottomEdgeOffset")) config.bottomEdgeOffset = v->AsInt(0);
 
     if (auto* v = root.Find("autoHideOnMaximized")) config.autoHideOnMaximized = v->AsBool(true);
@@ -266,18 +266,38 @@ bool ConfigManager::ImportFromNexusRegistry(DockConfig& config) const {
 
 void ConfigManager::PopulateFallbackItems(DockConfig& config) {
     config.pinnedItems.clear();
+    // Unlock icons on brand-new installations so users can immediately drag apps onto the Dock
+    config.lockIcons = false;
+    config.xOffsetPercent = 0.0f;
 
     DockItem start;
     start.kind = DockItemKind::StartMenu;
     start.label = L"开始菜单";
     config.pinnedItems.push_back(std::move(start));
 
-    DockItem explorer;
-    explorer.kind = DockItemKind::PinnedApp;
-    explorer.label = L"Explorer";
-    explorer.targetPath = L"C:\\Windows\\explorer.exe";
-    ResolveItemExePath(explorer);
-    config.pinnedItems.push_back(std::move(explorer));
+    auto addIfExists = [&](const wchar_t* label, const std::wstring& path) {
+        if (path.empty()) return;
+        DWORD attr = GetFileAttributesW(path.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+        DockItem item;
+        item.kind = DockItemKind::PinnedApp;
+        item.label = label;
+        item.targetPath = path;
+        ResolveItemExePath(item);
+        config.pinnedItems.push_back(std::move(item));
+    };
+
+    addIfExists(L"文件资源管理器", L"C:\\Windows\\explorer.exe");
+    addIfExists(L"Microsoft Edge", L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe");
+    addIfExists(L"记事本", L"C:\\Windows\\System32\\notepad.exe");
+
+    wchar_t wtPath[MAX_PATH * 2] = {};
+    if (ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe", wtPath, MAX_PATH * 2) > 0 &&
+        GetFileAttributesW(wtPath) != INVALID_FILE_ATTRIBUTES) {
+        addIfExists(L"终端", wtPath);
+    } else {
+        addIfExists(L"PowerShell", L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    }
 }
 
 } // namespace litedock

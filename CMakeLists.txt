@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LiteDock VERSION 0.1.0 LANGUAGES CXX)
+project(LiteDock VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,6 +40,10 @@ target_compile_definitions(LiteDock PRIVATE
 )
 
 if(MSVC)
+    # Statically link VC++ runtime (/MT) so LiteDock.exe runs standalone on any Windows 11 PC without redistributables
+    set_property(TARGET LiteDock PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
     target_compile_options(LiteDock PRIVATE
         /W4
         /permissive-
