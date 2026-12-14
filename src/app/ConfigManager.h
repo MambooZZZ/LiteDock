@@ -21,6 +21,8 @@ struct DockConfig {
 
     // Behavior
     bool autoHideOnMaximized = true;
+    bool hideOnFullscreen = true;     // Completely hide Dock & disable edge trigger during fullscreen games/apps
+    bool edgeSummonWhenHidden = false;// Do NOT pop up Dock on bottom-edge hover/swipe when hidden by maximized/fullscreen apps
     bool swipeEdgeActivation = true;
     bool keepVisibleOnShowDesktop = true;
     bool singleInstanceLaunch = true;

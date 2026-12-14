@@ -39,10 +39,55 @@ bool IsIgnoredSystemClass(HWND hwnd) {
            name == L"Shell_TrayWnd" ||
            name == L"Shell_SecondaryTrayWnd" ||
            name == L"Windows.UI.Core.CoreWindow" ||
+           name == L"Windows.UI.Input.InputSite.WindowClass" ||
+           name == L"Shell_InputSwitchTopLevelWindow" ||
            name == L"EdgeUiInputTopWndClass" ||
            name == L"TopLevelWindowForOverflowXamlIsland" ||
            name == L"LiteDockWindowClass" ||
-           name == L"LiteDockEdgeTriggerClass";
+           name == L"LiteDockEdgeTriggerClass" ||
+           name == L"LiteDockPreviewClass" ||
+           name == L"LiteDockSettingsWindowClass";
+}
+
+HWND FindDesktopShellHost() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        return progman;
+    }
+    HWND worker = nullptr;
+    EnumWindows([](HWND h, LPARAM lParam) -> BOOL {
+        wchar_t cls[32] = {};
+        if (GetClassNameW(h, cls, 32) > 0 && wcscmp(cls, L"WorkerW") == 0) {
+            if (FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                *reinterpret_cast<HWND*>(lParam) = h;
+                return FALSE;
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&worker));
+    return worker ? worker : progman;
+}
+
+bool GetEffectiveWindowRect(HWND hwnd, RECT& outRect) {
+    RECT ext = {};
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext, sizeof(ext))) &&
+        (ext.right - ext.left) > 0 && (ext.bottom - ext.top) > 0) {
+        outRect = ext;
+        return true;
+    }
+    return GetWindowRect(hwnd, &outRect) != FALSE;
+}
+
+bool IsInvisibleAlphaLayeredWindow(HWND hwnd, LONG_PTR exStyle) {
+    if (!(exStyle & WS_EX_LAYERED)) return false;
+    BYTE alpha = 255;
+    DWORD flags = 0;
+    if (GetLayeredWindowAttributes(hwnd, nullptr, &alpha, &flags)) {
+        if ((flags & LWA_ALPHA) && alpha == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::wstring QueryProcessAumid(DWORD pid) {
@@ -450,6 +495,131 @@ bool WindowTracker::HasMaximizedWindowOnMonitor(HMONITOR monitor) const {
     }, reinterpret_cast<LPARAM>(&ctx));
 
     return ctx.found;
+}
+
+bool WindowTracker::IsFullscreenWindowOnMonitor(HWND hwnd, HMONITOR monitor, HWND ignoreDockHwnd) {
+    if (!hwnd || hwnd == ignoreDockHwnd) return false;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+    if (IsIgnoredSystemClass(hwnd)) return false;
+    if (IsWindowCloaked(hwnd)) return false;
+
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) return false;
+    if (IsInvisibleAlphaLayeredWindow(hwnd, exStyle)) return false;
+
+    HMONITOR winMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (monitor && winMon != monitor) return false;
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(winMon, &mi)) return false;
+
+    RECT rc = {};
+    if (!GetEffectiveWindowRect(hwnd, rc)) return false;
+
+    constexpr int kTol = 4;
+    bool coversMonitor =
+        rc.left <= mi.rcMonitor.left + kTol &&
+        rc.top <= mi.rcMonitor.top + kTol &&
+        rc.right >= mi.rcMonitor.right - kTol &&
+        rc.bottom >= mi.rcMonitor.bottom - kTol;
+    if (!coversMonitor) return false;
+
+    // Distinguish fullscreen games / borderless fullscreen / F11 / fullscreen video from normal maximized windows:
+    // Normal maximized desktop apps have WS_CAPTION AND IsZoomed == TRUE AND are not WS_EX_TOPMOST.
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
+    bool isZoomed = IsZoomed(hwnd) != FALSE;
+    bool isTopMost = (exStyle & WS_EX_TOPMOST) != 0;
+
+    if (!hasCaption || !isZoomed || isTopMost) {
+        return true;
+    }
+
+    // Fallback for exclusive fullscreen DirectX/OpenGL apps that keep WS_CAPTION + WS_MAXIMIZE
+    if (hwnd == GetForegroundWindow()) {
+        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+            (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_BUSY)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool WindowTracker::HasFullscreenAppOnMonitor(HMONITOR monitor) const {
+    HWND desktopHost = FindDesktopShellHost();
+    HWND fg = GetForegroundWindow();
+
+    // If the user explicitly switched to the desktop (Win+D or clicked wallpaper), do not suppress the Dock.
+    if (fg) {
+        if (fg == desktopHost) return false;
+        wchar_t fgCls[64] = {};
+        if (GetClassNameW(fg, fgCls, 64) > 0 &&
+            (wcscmp(fgCls, L"Progman") == 0 || wcscmp(fgCls, L"WorkerW") == 0)) {
+            return false;
+        }
+    }
+
+    // 1. Official Windows fullscreen / D3D fullscreen state (scoped to the Dock's monitor)
+    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
+        if (quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+            if (!fg || !monitor || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == monitor) {
+                return true;
+            }
+        } else if (quns == QUNS_BUSY && fg && !IsIgnoredSystemClass(fg)) {
+            HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if (!monitor || fgMon == monitor) {
+                if (IsFullscreenWindowOnMonitor(fg, monitor, dockHwnd_)) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Direct foreground fullscreen check (catches borderless games even when QUNS lags)
+    if (fg && IsFullscreenWindowOnMonitor(fg, monitor, dockHwnd_)) {
+        return true;
+    }
+
+    // 3. Top-to-bottom Z-order scan on the Dock's monitor.
+    //    Handles dual-monitor setups where a borderless game occupies the primary monitor
+    //    while the user briefly interacts with a window on a secondary monitor: clicking back
+    //    onto the bottom of the primary monitor must still hit the game, never LiteDock.
+    for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (desktopHost && h == desktopHost) {
+            // Reached the desktop shell layer; anything behind it (e.g. wallpaper engine) is not a fullscreen app.
+            break;
+        }
+        if (h == dockHwnd_) continue;
+        if (!IsWindowVisible(h) || IsIconic(h)) continue;
+        if (IsIgnoredSystemClass(h)) continue;
+        if (IsWindowCloaked(h)) continue;
+
+        LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) continue;
+        if (IsInvisibleAlphaLayeredWindow(h, ex)) continue;
+
+        HMONITOR winMon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if (monitor && winMon != monitor) continue;
+
+        if (IsFullscreenWindowOnMonitor(h, monitor, dockHwnd_)) {
+            return true;
+        }
+
+        if (ex & WS_EX_TOOLWINDOW) continue;
+        // Skip small unfocused topmost widgets/PiP windows so they don't mask a borderless game underneath
+        if ((ex & WS_EX_TOPMOST) && h != fg) continue;
+
+        if (IsUserAppWindow(h, dockHwnd_)) {
+            // Topmost visible normal app on this monitor is NOT fullscreen (e.g. user Alt+Tabbed out of game)
+            return false;
+        }
+    }
+
+    return false;
 }
 
 } // namespace litedock

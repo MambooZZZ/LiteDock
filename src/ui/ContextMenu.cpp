@@ -33,6 +33,10 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
                 IDM_TOGGLE_HIDE_TASKBAR, L"隐藏 Windows 系统任务栏");
     AppendMenuW(menu, MF_STRING | (config.autoHideOnMaximized ? MF_CHECKED : 0),
                 IDM_TOGGLE_AUTOHIDE_MAX, L"最大化窗口时自动隐藏 Dock");
+    AppendMenuW(menu, MF_STRING | (config.hideOnFullscreen ? MF_CHECKED : 0),
+                IDM_TOGGLE_HIDE_FULLSCREEN, L"全屏/游戏时完全隐藏 (防误触)");
+    AppendMenuW(menu, MF_STRING | (config.edgeSummonWhenHidden ? MF_CHECKED : 0),
+                IDM_TOGGLE_EDGE_SUMMON, L"隐藏时允许底部边缘唤出 Dock");
     AppendMenuW(menu, MF_STRING | (config.showWindowPreview ? MF_CHECKED : 0),
                 IDM_TOGGLE_WINDOW_PREVIEW, L"悬停多窗口实时预览");
     AppendMenuW(menu, MF_STRING | (config.showBackground ? MF_CHECKED : 0),

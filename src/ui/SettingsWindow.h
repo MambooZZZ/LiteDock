@@ -58,6 +58,8 @@ private:
         IDC_CHK_AUTOSTART,
         IDC_CHK_HIDE_TASKBAR,
         IDC_CHK_AUTOHIDE_MAX,
+        IDC_CHK_HIDE_FULLSCREEN,
+        IDC_CHK_EDGE_SUMMON,
         IDC_CHK_WIN_D,
         IDC_CHK_PREVIEW,
         IDC_CHK_LOCK_ICONS,

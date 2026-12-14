@@ -33,10 +33,15 @@ public:
     // Enumerates currently open top-level user application windows, grouped by exe path.
     std::vector<RunningAppGroup> QueryRunningGroups() const;
 
-    // Checks if any non-dock app window on the primary monitor is maximized/fullscreen.
+    // Checks if any non-dock app window on the target monitor is maximized/fullscreen.
     bool HasMaximizedWindowOnMonitor(HMONITOR monitor) const;
 
+    // Checks if a true fullscreen or borderless-fullscreen app/game is active on the target monitor
+    // (distinguishes fullscreen games/videos/F11 apps from regular maximized desktop windows).
+    bool HasFullscreenAppOnMonitor(HMONITOR monitor) const;
+
     static bool IsUserAppWindow(HWND hwnd, HWND ignoreDockHwnd);
+    static bool IsFullscreenWindowOnMonitor(HWND hwnd, HMONITOR monitor, HWND ignoreDockHwnd);
 
 private:
     static void CALLBACK WinEventProc(

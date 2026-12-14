@@ -96,9 +96,11 @@ private:
 
     // Auto-hide & Win+D state
     bool autoHidden_ = false;
+    bool fullscreenSuppressed_ = false;
     bool temporarilySummoned_ = false;
     bool showingOnDesktop_ = false;
     bool initializedDisplay_ = false;
+    bool windowDebouncePending_ = false;
 
     // In-Dock drag reorder state (for pinned items when unlocked)
     int dragCandidateIndex_ = -1;

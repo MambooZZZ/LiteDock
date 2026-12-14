@@ -94,10 +94,11 @@ bool DockController::Initialize(HINSTANCE hInst) {
     RebuildDisplayItems();
     RecalculateWindowGeometry(true);
 
-    // Event-driven window monitoring (zero polling)
+    // Event-driven window monitoring (zero polling, throttled so rapid game/overlay events can never starve updates)
     windowTracker_.Start(window_.Handle(), [this]() {
-        if (window_.Handle()) {
-            SetTimer(window_.Handle(), kWindowDebounceTimerId, 75, nullptr);
+        if (window_.Handle() && !windowDebouncePending_) {
+            windowDebouncePending_ = true;
+            SetTimer(window_.Handle(), kWindowDebounceTimerId, 60, nullptr);
         }
     });
 
@@ -311,7 +312,14 @@ bool DockController::IsShowDesktopActive(HWND ignoreDockHwnd) {
         if (h == ignoreDockHwnd) continue;
         if (!IsWindowVisible(h) || IsIconic(h)) continue;
         LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        if (ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) continue;
+        if (ex & WS_EX_TOOLWINDOW) continue;
+        if (ex & WS_EX_TOPMOST) {
+            // Never mistake a topmost fullscreen game/app for "Show Desktop"
+            if (WindowTracker::IsFullscreenWindowOnMonitor(h, nullptr, ignoreDockHwnd)) {
+                return false;
+            }
+            continue;
+        }
         if (WindowTracker::IsUserAppWindow(h, ignoreDockHwnd)) {
             return false; // Found a visible normal app window above the desktop
         }
@@ -346,7 +354,7 @@ void DockController::SyncFlashingFlags() {
         if (flash) anyFlashing = true;
     }
 
-    if (anyFlashing) {
+    if (anyFlashing && !autoHidden_ && !fullscreenSuppressed_) {
         StartAnimationLoop();
     }
 }
@@ -361,14 +369,18 @@ void DockController::HandleShellHook(WPARAM wParam, LPARAM lParam) {
         if (target != GetForegroundWindow() && IsWindow(target)) {
             flashingWindows_.insert(target);
             SyncFlashingFlags();
-            StepAnimationAndRender(true);
+            if (!autoHidden_ && !fullscreenSuppressed_) {
+                StepAnimationAndRender(true);
+            }
         }
     } else if (wParam == HSHELL_WINDOWACTIVATED ||
                wParam == HSHELL_RUDEAPPACTIVATED ||
                wParam == HSHELL_WINDOWDESTROYED) {
         if (flashingWindows_.erase(target) > 0) {
             SyncFlashingFlags();
-            StepAnimationAndRender(true);
+            if (!autoHidden_ && !fullscreenSuppressed_) {
+                StepAnimationAndRender(true);
+            }
         }
     }
 }
@@ -561,6 +573,31 @@ void DockController::StepAnimationAndRender(bool forceRender) {
 void DockController::UpdateAutoHideState() {
     if (!window_.Handle()) return;
 
+    // 1. Highest priority: completely suppress Dock and bottom edge trigger during fullscreen games/apps
+    bool hasFullscreen = config_.hideOnFullscreen &&
+                         windowTracker_.HasFullscreenAppOnMonitor(monitor_.handle);
+    if (hasFullscreen) {
+        fullscreenSuppressed_ = true;
+        showingOnDesktop_ = false;
+        autoHidden_ = true;
+        temporarilySummoned_ = false;
+        mouseInside_ = false;
+        hoveredIndex_ = -1;
+        previewHoverIndex_ = -1;
+        previewActiveIndex_ = -1;
+        KillTimer(window_.Handle(), kSummonHideTimerId);
+        KillTimer(window_.Handle(), kPreviewHoverTimerId);
+        KillTimer(window_.Handle(), kPreviewHideTimerId);
+        previewPopup_.Hide();
+        StopAnimationLoop();
+        edgeHide_.SetTriggerActive(false);
+        window_.SetVisible(false, false);
+        return;
+    }
+
+    bool wasFullscreenSuppressed = fullscreenSuppressed_;
+    fullscreenSuppressed_ = false;
+
     bool showDesktop = config_.keepVisibleOnShowDesktop && IsShowDesktopActive(window_.Handle());
 
     if (showDesktop) {
@@ -571,6 +608,7 @@ void DockController::UpdateAutoHideState() {
         temporarilySummoned_ = false;
         edgeHide_.SetTriggerActive(false);
         window_.SetVisible(true, true);
+        SyncFlashingFlags();
         StepAnimationAndRender(true);
         return;
     }
@@ -581,18 +619,22 @@ void DockController::UpdateAutoHideState() {
                         windowTracker_.HasMaximizedWindowOnMonitor(monitor_.handle);
 
     if (hasMaximized && !temporarilySummoned_ && !mouseInside_) {
-        if (!autoHidden_) {
+        if (!autoHidden_ || wasFullscreenSuppressed) {
             autoHidden_ = true;
+            previewPopup_.Hide();
+            previewActiveIndex_ = -1;
             StopAnimationLoop();
             window_.SetVisible(false, false);
-            edgeHide_.SetTriggerActive(true);
         }
+        // Only activate the bottom-edge trigger if explicitly enabled in config (disabled by default)
+        edgeHide_.SetTriggerActive(config_.edgeSummonWhenHidden);
     } else if (!hasMaximized) {
         temporarilySummoned_ = false;
+        edgeHide_.SetTriggerActive(false);
         if (autoHidden_ || !window_.IsVisible()) {
             autoHidden_ = false;
-            edgeHide_.SetTriggerActive(false);
             window_.SetVisible(true, false);
+            SyncFlashingFlags();
             StepAnimationAndRender(true);
         } else {
             // Return to normal Z-order when leaving Show Desktop with non-maximized windows
@@ -604,10 +646,19 @@ void DockController::UpdateAutoHideState() {
 
 void DockController::SummonFromEdge() {
     if (!window_.Handle()) return;
+    if (!config_.edgeSummonWhenHidden) {
+        edgeHide_.SetTriggerActive(false);
+        return;
+    }
+    if (config_.hideOnFullscreen && windowTracker_.HasFullscreenAppOnMonitor(monitor_.handle)) {
+        UpdateAutoHideState();
+        return;
+    }
     autoHidden_ = false;
     temporarilySummoned_ = true;
     edgeHide_.SetTriggerActive(false);
     window_.SetVisible(true, true);
+    SyncFlashingFlags();
     StepAnimationAndRender(true);
     // If cursor doesn't enter Dock within 1.8s, hide it back
     SetTimer(window_.Handle(), kSummonHideTimerId, 1800, nullptr);
@@ -855,6 +906,18 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
             UpdateAutoHideState();
             settingsWindow_.RefreshFromConfig();
             break;
+        case IDM_TOGGLE_HIDE_FULLSCREEN:
+            config_.hideOnFullscreen = !config_.hideOnFullscreen;
+            configMgr_->Save(config_);
+            UpdateAutoHideState();
+            settingsWindow_.RefreshFromConfig();
+            break;
+        case IDM_TOGGLE_EDGE_SUMMON:
+            config_.edgeSummonWhenHidden = !config_.edgeSummonWhenHidden;
+            configMgr_->Save(config_);
+            UpdateAutoHideState();
+            settingsWindow_.RefreshFromConfig();
+            break;
         case IDM_TOGGLE_WINDOW_PREVIEW:
             config_.showWindowPreview = !config_.showWindowPreview;
             if (!config_.showWindowPreview) {
@@ -1081,6 +1144,9 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             StartAnimationLoop();
             if (temporarilySummoned_) {
                 SetTimer(hwnd, kSummonHideTimerId, 380, nullptr);
+            } else if (config_.autoHideOnMaximized || config_.hideOnFullscreen) {
+                // If an app maximized while the cursor was still over the Dock, hide cleanly once cursor leaves
+                UpdateAutoHideState();
             }
             handled = true;
             return 0;
@@ -1157,14 +1223,15 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             }
             if (wParam == kWindowDebounceTimerId) {
                 KillTimer(hwnd, kWindowDebounceTimerId);
+                windowDebouncePending_ = false;
                 taskbar_.EnforceHiddenIfEnabled();
                 if (temporarilySummoned_ && !mouseInside_ && !previewPopup_.IsCursorInside() && !taskbar_.IsPeeking()) {
                     temporarilySummoned_ = false;
                 }
+                UpdateAutoHideState();
                 RebuildDisplayItems();
                 // Do not resize window on normal app open/close (pre-allocated transparent headroom prevents jitter)
-                RecalculateWindowGeometry(true, false);
-                UpdateAutoHideState();
+                RecalculateWindowGeometry(!autoHidden_ && !fullscreenSuppressed_, false);
                 handled = true;
                 return 0;
             }
@@ -1221,7 +1288,8 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
         }
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED: {
-            RecalculateWindowGeometry(true);
+            UpdateAutoHideState();
+            RecalculateWindowGeometry(!autoHidden_ && !fullscreenSuppressed_, true);
             handled = true;
             return 0;
         }

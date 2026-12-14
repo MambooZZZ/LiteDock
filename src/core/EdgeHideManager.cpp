@@ -60,8 +60,14 @@ void EdgeHideManager::UpdateMonitorRect(const RECT& monitorRect) {
 }
 
 void EdgeHideManager::SetTriggerActive(bool active) {
+    if (!triggerHwnd_) {
+        active_ = active;
+        return;
+    }
+    if (active_ == active && (active == (IsWindowVisible(triggerHwnd_) != FALSE))) {
+        return;
+    }
     active_ = active;
-    if (!triggerHwnd_) return;
     if (active_) {
         ShowWindow(triggerHwnd_, SW_SHOWNOACTIVATE);
         SetWindowPos(triggerHwnd_, HWND_TOPMOST, 0, 0, 0, 0,

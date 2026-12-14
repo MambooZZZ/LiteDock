@@ -52,7 +52,7 @@ void SettingsWindow::Show(HINSTANCE hInst, DockConfig* config, Callbacks callbac
     auto dip = [&](float v) { return static_cast<int>(std::round(v * scale_)); };
 
     int winW = dip(470.0f);
-    int winH = dip(600.0f);
+    int winH = dip(628.0f);
     int monW = mon.workRect.right - mon.workRect.left;
     int monH = mon.workRect.bottom - mon.workRect.top;
     int x = mon.workRect.left + (monW - winW) / 2;
@@ -230,7 +230,8 @@ void SettingsWindow::CreateControls() {
     };
 
     addCheckPair(L"开机自动启动 LiteDock", IDC_CHK_AUTOSTART, L"隐藏 Windows 系统任务栏", IDC_CHK_HIDE_TASKBAR);
-    addCheckPair(L"最大化窗口时自动隐藏", IDC_CHK_AUTOHIDE_MAX, L"Win+D 显示桌面保持可见", IDC_CHK_WIN_D);
+    addCheckPair(L"最大化窗口时自动隐藏", IDC_CHK_AUTOHIDE_MAX, L"全屏/游戏时完全隐藏", IDC_CHK_HIDE_FULLSCREEN);
+    addCheckPair(L"隐藏时底部边缘唤出", IDC_CHK_EDGE_SUMMON, L"Win+D 显示桌面保持可见", IDC_CHK_WIN_D);
     addCheckPair(L"悬停多窗口实时预览", IDC_CHK_PREVIEW, L"锁定图标 (防误拖/误删)", IDC_CHK_LOCK_ICONS);
 
     y += dip(16.0f);
@@ -274,6 +275,8 @@ void SettingsWindow::SyncControlsFromConfig() {
     CheckDlgButton(hwnd_, IDC_CHK_AUTOSTART, IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, IDC_CHK_HIDE_TASKBAR, config_->hideSystemTaskbar ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, IDC_CHK_AUTOHIDE_MAX, config_->autoHideOnMaximized ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd_, IDC_CHK_HIDE_FULLSCREEN, config_->hideOnFullscreen ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd_, IDC_CHK_EDGE_SUMMON, config_->edgeSummonWhenHidden ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, IDC_CHK_WIN_D, config_->keepVisibleOnShowDesktop ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, IDC_CHK_PREVIEW, config_->showWindowPreview ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(hwnd_, IDC_CHK_LOCK_ICONS, config_->lockIcons ? BST_CHECKED : BST_UNCHECKED);
@@ -388,6 +391,14 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 case IDC_CHK_AUTOHIDE_MAX:
                     config_->autoHideOnMaximized = (IsDlgButtonChecked(hwnd_, id) == BST_CHECKED);
+                    if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(false);
+                    break;
+                case IDC_CHK_HIDE_FULLSCREEN:
+                    config_->hideOnFullscreen = (IsDlgButtonChecked(hwnd_, id) == BST_CHECKED);
+                    if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(false);
+                    break;
+                case IDC_CHK_EDGE_SUMMON:
+                    config_->edgeSummonWhenHidden = (IsDlgButtonChecked(hwnd_, id) == BST_CHECKED);
                     if (callbacks_.onConfigChanged) callbacks_.onConfigChanged(false);
                     break;
                 case IDC_CHK_WIN_D:

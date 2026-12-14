@@ -122,6 +122,8 @@ bool ConfigManager::Load(DockConfig& config) {
     if (auto* v = root.Find("bottomEdgeOffset")) config.bottomEdgeOffset = v->AsInt(0);
 
     if (auto* v = root.Find("autoHideOnMaximized")) config.autoHideOnMaximized = v->AsBool(true);
+    if (auto* v = root.Find("hideOnFullscreen")) config.hideOnFullscreen = v->AsBool(true);
+    if (auto* v = root.Find("edgeSummonWhenHidden")) config.edgeSummonWhenHidden = v->AsBool(false);
     if (auto* v = root.Find("swipeEdgeActivation")) config.swipeEdgeActivation = v->AsBool(true);
     if (auto* v = root.Find("keepVisibleOnShowDesktop")) config.keepVisibleOnShowDesktop = v->AsBool(true);
     if (auto* v = root.Find("singleInstanceLaunch")) config.singleInstanceLaunch = v->AsBool(true);
@@ -169,6 +171,8 @@ bool ConfigManager::Save(const DockConfig& config) const {
     root["bottomEdgeOffset"] = config.bottomEdgeOffset;
 
     root["autoHideOnMaximized"] = config.autoHideOnMaximized;
+    root["hideOnFullscreen"] = config.hideOnFullscreen;
+    root["edgeSummonWhenHidden"] = config.edgeSummonWhenHidden;
     root["swipeEdgeActivation"] = config.swipeEdgeActivation;
     root["keepVisibleOnShowDesktop"] = config.keepVisibleOnShowDesktop;
     root["singleInstanceLaunch"] = config.singleInstanceLaunch;
