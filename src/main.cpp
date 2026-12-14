@@ -4,11 +4,50 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <cstdio>
 #include <cstdlib>
 
 namespace {
 
-LONG WINAPI UnhandledExceptionRestore(EXCEPTION_POINTERS*) {
+void WriteCrashDiagnostic(EXCEPTION_POINTERS* ep) {
+    wchar_t exePath[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return;
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (slash) *(slash + 1) = L'\0';
+    wchar_t logPath[MAX_PATH] = {};
+    swprintf_s(logPath, L"%sLiteDock_crash.log", exePath);
+
+    HANDLE hf = CreateFileW(logPath, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf == INVALID_HANDLE_VALUE) return;
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+
+    HMODULE mod = nullptr;
+    wchar_t modName[MAX_PATH] = L"unknown";
+    uintptr_t rva = 0;
+    if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   static_cast<LPCWSTR>(addr), &mod) && mod) {
+        GetModuleFileNameW(mod, modName, MAX_PATH);
+        rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+    }
+
+    char buf[512] = {};
+    int n = sprintf_s(buf, "[%04d-%02d-%02d %02d:%02d:%02d] CRASH code=0x%08lX addr=%p rva=0x%llX mod=%ls\r\n",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                      code, addr, static_cast<unsigned long long>(rva), modName);
+    if (n > 0) {
+        DWORD written = 0;
+        WriteFile(hf, buf, static_cast<DWORD>(n), &written, nullptr);
+    }
+    CloseHandle(hf);
+}
+
+LONG WINAPI UnhandledExceptionRestore(EXCEPTION_POINTERS* ep) {
+    WriteCrashDiagnostic(ep);
     litedock::TaskbarController::EmergencyRestoreIfNeeded();
     return EXCEPTION_EXECUTE_HANDLER;
 }

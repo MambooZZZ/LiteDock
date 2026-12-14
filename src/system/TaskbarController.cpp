@@ -336,6 +336,17 @@ void TaskbarController::SetHideTaskbarEnabled(bool enabled) {
 }
 
 void TaskbarController::ToggleTrayPopup(POINT anchorScreenPt, int fallbackAutoRehideMs) {
+    // Reentrancy guard: prevent recursive calls if user double-clicks tray button while pumping messages
+    static std::atomic<bool> s_inToggle{false};
+    bool expected = false;
+    if (!s_inToggle.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    struct ReentryReset {
+        std::atomic<bool>& flag;
+        ~ReentryReset() { flag.store(false); }
+    } resetGuard{s_inToggle};
+
     // 1. If overflow popup is currently open, dismiss it through XAML's own ESC handler
     //    (never call ShowWindow(SW_HIDE) directly, which desyncs Win11's XAML toggle state).
     HWND existingOv = FindOverflowPopup();

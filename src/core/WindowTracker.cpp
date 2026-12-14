@@ -10,7 +10,9 @@
 #include <propkey.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <cstdlib>
 #include <unordered_map>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -155,26 +157,33 @@ uint64_t ComputeWindowIconHash(HWND hwnd) {
     HBITMAP bmp = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
     if (bmp) {
         BITMAP bm = {};
-        if (GetObjectW(bmp, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight > 0) {
-            int w = std::min<int>(bm.bmWidth, 16);
-            int h = std::min<int>(bm.bmHeight, 16);
-            BITMAPINFO bi = {};
-            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
+        if (GetObjectW(bmp, sizeof(bm), &bm) > 0 && bm.bmWidth > 0 && bm.bmHeight != 0) {
+            const int srcW = bm.bmWidth;
+            const int srcH = std::abs(bm.bmHeight);
+            if (srcW <= 512 && srcH <= 512) {
+                BITMAPINFO bi = {};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = srcW;
+                bi.bmiHeader.biHeight = -srcH;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
 
-            uint32_t pixels[16 * 16] = {};
-            HDC hdc = GetDC(nullptr);
-            if (GetDIBits(hdc, bmp, 0, h, pixels, &bi, DIB_RGB_COLORS) > 0) {
-                for (int i = 0; i < w * h; ++i) {
-                    hash ^= static_cast<uint64_t>(pixels[i]);
-                    hash *= 1099511628211ULL;
+                // Always allocate full source dimensions so GetDIBits can never overflow the buffer
+                std::vector<uint32_t> pixels(static_cast<size_t>(srcW) * static_cast<size_t>(srcH), 0);
+                HDC hdc = GetDC(nullptr);
+                if (hdc && GetDIBits(hdc, bmp, 0, static_cast<UINT>(srcH), pixels.data(), &bi, DIB_RGB_COLORS) > 0) {
+                    const int stepX = std::max(1, srcW / 16);
+                    const int stepY = std::max(1, srcH / 16);
+                    for (int y = 0; y < srcH; y += stepY) {
+                        for (int x = 0; x < srcW; x += stepX) {
+                            hash ^= static_cast<uint64_t>(pixels[static_cast<size_t>(y) * srcW + x]);
+                            hash *= 1099511628211ULL;
+                        }
+                    }
                 }
+                if (hdc) ReleaseDC(nullptr, hdc);
             }
-            ReleaseDC(nullptr, hdc);
         }
     }
     if (ii.hbmColor) DeleteObject(ii.hbmColor);

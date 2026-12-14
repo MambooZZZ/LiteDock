@@ -226,9 +226,11 @@ void DockRenderer::DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active) {
         : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f);
 
     ComPtr<ID2D1SolidColorBrush> bgBrush, borderBrush, fgBrush;
-    renderTarget_->CreateSolidColorBrush(bgColor, &bgBrush);
-    renderTarget_->CreateSolidColorBrush(borderColor, &borderBrush);
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.96f), &fgBrush);
+    if (FAILED(renderTarget_->CreateSolidColorBrush(bgColor, &bgBrush)) ||
+        FAILED(renderTarget_->CreateSolidColorBrush(borderColor, &borderBrush)) ||
+        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.96f), &fgBrush))) {
+        return;
+    }
 
     D2D1_RECT_F inner = D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f, rect.right - 1.5f, rect.bottom - 1.5f);
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(inner, r, r), bgBrush.Get());
@@ -263,8 +265,10 @@ void DockRenderer::DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active) {
 void DockRenderer::DrawFallbackAppVector(const D2D1_RECT_F& rect) {
     float r = (rect.right - rect.left) * 0.22f;
     ComPtr<ID2D1SolidColorBrush> bg, fg;
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.28f, 0.34f, 0.44f, 0.90f), &bg);
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.92f, 0.98f, 0.90f), &fg);
+    if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.28f, 0.34f, 0.44f, 0.90f), &bg)) ||
+        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.92f, 0.98f, 0.90f), &fg))) {
+        return;
+    }
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, r, r), bg.Get());
     float pad = (rect.right - rect.left) * 0.28f;
     renderTarget_->DrawRoundedRectangle(
@@ -357,8 +361,10 @@ void DockRenderer::DrawOptionalBackground(
     float botY = baselineYDip + (config.showReflection ? config.iconSize * config.reflectionRatio * 0.55f : 8.0f);
 
     ComPtr<ID2D1SolidColorBrush> fill, border;
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.12f, 0.15f, std::clamp(config.backgroundAlpha, 0.05f, 0.85f)), &fill);
-    renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &border);
+    if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.11f, 0.12f, 0.15f, std::clamp(config.backgroundAlpha, 0.05f, 0.85f)), &fill)) ||
+        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f), &border))) {
+        return;
+    }
 
     D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(minX, topY, maxX, botY), 14.0f, 14.0f);
     renderTarget_->FillRoundedRectangle(rr, fill.Get());

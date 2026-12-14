@@ -420,7 +420,7 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (callbacks_.onOpenConfigFile) callbacks_.onOpenConfigFile();
                     break;
                 case IDC_BTN_CLOSE:
-                    Close();
+                    PostMessageW(hwnd_, WM_CLOSE, 0, 0);
                     break;
                 default:
                     break;

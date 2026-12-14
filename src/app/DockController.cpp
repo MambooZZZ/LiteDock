@@ -749,25 +749,24 @@ void DockController::HandleLeftClick(int itemIndex) {
     KillTimer(window_.Handle(), kPreviewHoverTimerId);
 
     if (itemIndex < 0 || itemIndex >= static_cast<int>(displayItems_.size())) return;
-    DockItem& item = displayItems_[itemIndex];
 
-    if (item.kind == DockItemKind::TrayToggle) {
-        AnimationEngine::TriggerBounce(item, false);
+    // Copy item by value before any shell/tray call that may pump messages and mutate displayItems_
+    const DockItem itemCopy = displayItems_[itemIndex];
+
+    if (itemCopy.kind == DockItemKind::TrayToggle) {
+        AnimationEngine::TriggerBounce(displayItems_[itemIndex], false);
         StartAnimationLoop();
         POINT anchor = GetTrayButtonAnchorScreenPt();
         taskbar_.ToggleTrayPopup(anchor, config_.trayAutoRehideMs);
-        if (taskbar_.IsPeeking()) {
-            SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
-        } else {
-            // Keep timer running briefly if tooltip cleanup ticks are pending after closing popup
-            SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
-        }
+        SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
         StepAnimationAndRender(true);
         return;
     }
 
-    bool launchedNew = Launcher::ActivateOrLaunch(item, config_.singleInstanceLaunch);
-    AnimationEngine::TriggerBounce(item, launchedNew);
+    bool launchedNew = Launcher::ActivateOrLaunch(itemCopy, config_.singleInstanceLaunch);
+    if (itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size())) {
+        AnimationEngine::TriggerBounce(displayItems_[itemIndex], launchedNew);
+    }
     StartAnimationLoop();
     StepAnimationAndRender(true);
 
@@ -781,35 +780,42 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
     previewActiveIndex_ = -1;
     KillTimer(window_.Handle(), kPreviewHoverTimerId);
 
-    const DockItem* target = (itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size()))
-                                 ? &displayItems_[itemIndex]
-                                 : nullptr;
+    // Snapshot clicked item by value so background RebuildDisplayItems() during TrackPopupMenuEx never dangles!
+    bool hasTarget = (itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size()));
+    DockItem targetCopy;
+    if (hasTarget) {
+        targetCopy = displayItems_[itemIndex];
+    }
 
-    UINT cmd = ContextMenu::Show(window_.Handle(), screenPt, target, config_);
+    UINT cmd = ContextMenu::Show(window_.Handle(), screenPt, hasTarget ? &targetCopy : nullptr, config_);
     if (cmd == 0) return;
 
     switch (cmd) {
         case IDM_ITEM_OPEN:
-            HandleLeftClick(itemIndex);
+            if (hasTarget && itemIndex < static_cast<int>(displayItems_.size())) {
+                HandleLeftClick(itemIndex);
+            }
             break;
         case IDM_ITEM_RUN_ADMIN:
-            if (target) {
-                Launcher::LaunchNewInstance(*target, true);
-                AnimationEngine::TriggerBounce(displayItems_[itemIndex]);
-                StartAnimationLoop();
+            if (hasTarget) {
+                Launcher::LaunchNewInstance(targetCopy, true);
+                if (itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size())) {
+                    AnimationEngine::TriggerBounce(displayItems_[itemIndex], true);
+                    StartAnimationLoop();
+                }
             }
             break;
         case IDM_ITEM_REMOVE:
-            if (target && target->kind == DockItemKind::PinnedApp && !config_.lockIcons) {
+            if (hasTarget && targetCopy.kind == DockItemKind::PinnedApp && !config_.lockIcons) {
                 auto& pinned = config_.pinnedItems;
                 auto it = std::find_if(pinned.begin(), pinned.end(), [&](const DockItem& p) {
-                    return p.kind == DockItemKind::PinnedApp && p.targetPath == target->targetPath;
+                    return p.kind == DockItemKind::PinnedApp && p.targetPath == targetCopy.targetPath;
                 });
                 if (it != pinned.end()) {
                     pinned.erase(it);
                     configMgr_->Save(config_);
                     RebuildDisplayItems();
-                    RecalculateWindowGeometry(true);
+                    RecalculateWindowGeometry(true, false);
                 }
             }
             break;
