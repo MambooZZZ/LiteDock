@@ -45,6 +45,21 @@ void Launcher::FocusOrToggleWindow(HWND hwnd) {
 }
 
 void Launcher::LaunchNewInstance(const DockItem& item, bool runAsAdmin) {
+    // Support pinned UWP / MSIX apps via shell:AppsFolder\<AUMID>
+    if (!item.aumid.empty() && !runAsAdmin) {
+        std::wstring appsTarget = L"shell:AppsFolder\\" + item.aumid;
+        SHELLEXECUTEINFOW sei = {};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"open";
+        sei.lpFile = L"explorer.exe";
+        sei.lpParameters = appsTarget.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) {
+            return;
+        }
+    }
+
     if (item.targetPath.empty()) return;
 
     SHELLEXECUTEINFOW sei = {};

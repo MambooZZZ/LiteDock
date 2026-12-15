@@ -139,11 +139,16 @@ void DockController::RebuildDisplayItems() {
         item.isRunning = false;
         item.windows.clear();
 
-        if (item.kind == DockItemKind::PinnedApp && !item.resolvedExePath.empty()) {
+        if (item.kind == DockItemKind::PinnedApp && (!item.resolvedExePath.empty() || !item.aumid.empty())) {
+            std::wstring itemAumidLower = ToLower(item.aumid);
             for (const auto& grp : runningGroups) {
                 // Only merge primary app windows into the pinned icon; keep auxiliary windows
                 // (e.g. WeChat image preview) as their own separate icon on the right!
-                if (!grp.isAuxiliaryWindow && !grp.exePathLower.empty() && grp.exePathLower == item.resolvedExePath) {
+                bool matchAumid = !itemAumidLower.empty() && !grp.aumid.empty() &&
+                                  ToLower(grp.aumid) == itemAumidLower;
+                bool matchExe = !item.resolvedExePath.empty() && !grp.exePathLower.empty() &&
+                                grp.exePathLower == item.resolvedExePath;
+                if (!grp.isAuxiliaryWindow && (matchAumid || matchExe)) {
                     item.isRunning = true;
                     item.windows = grp.windows;
                     if (item.aumid.empty() && !grp.aumid.empty()) {
@@ -856,19 +861,38 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
                 }
             }
             break;
-        case IDM_ITEM_REMOVE:
-            if (hasTarget && targetCopy.kind == DockItemKind::PinnedApp && !config_.lockIcons) {
-                auto& pinned = config_.pinnedItems;
-                auto it = std::find_if(pinned.begin(), pinned.end(), [&](const DockItem& p) {
-                    return p.kind == DockItemKind::PinnedApp && p.targetPath == targetCopy.targetPath;
-                });
-                if (it != pinned.end()) {
-                    pinned.erase(it);
-                    configMgr_->Save(config_);
-                    RebuildDisplayItems();
-                    RecalculateWindowGeometry(true, false);
-                }
+        case IDM_ITEM_PIN:
+            if (hasTarget && targetCopy.kind == DockItemKind::RunningApp) {
+                PinRunningItem(targetCopy);
             }
+            break;
+        case IDM_ITEM_CHANGE_ICON:
+            if (hasTarget && (targetCopy.kind == DockItemKind::PinnedApp || targetCopy.kind == DockItemKind::StartMenu)) {
+                ChangeItemIconViaDialog(targetCopy);
+            }
+            break;
+        case IDM_ITEM_RESET_ICON:
+            if (hasTarget && (targetCopy.kind == DockItemKind::PinnedApp || targetCopy.kind == DockItemKind::StartMenu)) {
+                ResetItemIcon(targetCopy);
+            }
+            break;
+        case IDM_ITEM_MOVE_LEFT:
+            if (hasTarget && targetCopy.kind == DockItemKind::PinnedApp) {
+                MovePinnedItem(targetCopy, -1);
+            }
+            break;
+        case IDM_ITEM_MOVE_RIGHT:
+            if (hasTarget && targetCopy.kind == DockItemKind::PinnedApp) {
+                MovePinnedItem(targetCopy, +1);
+            }
+            break;
+        case IDM_ITEM_REMOVE:
+            if (hasTarget && targetCopy.kind == DockItemKind::PinnedApp) {
+                RemovePinnedItem(targetCopy);
+            }
+            break;
+        case IDM_ADD_APP:
+            AddAppsViaDialog();
             break;
         case IDM_TRAY_POPUP: {
             POINT anchor = GetTrayButtonAnchorScreenPt();
@@ -987,51 +1011,205 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
     }
 }
 
-void DockController::HandleDropFiles(HDROP hDrop) {
-    if (config_.lockIcons) {
-        DragFinish(hDrop);
-        return;
+int DockController::FindPinnedIndex(const DockItem& snap) const {
+    for (size_t i = 0; i < config_.pinnedItems.size(); ++i) {
+        const auto& p = config_.pinnedItems[i];
+        if (p.kind != snap.kind) continue;
+        if (p.kind == DockItemKind::StartMenu) {
+            return static_cast<int>(i);
+        }
+        if (p.kind == DockItemKind::PinnedApp) {
+            if (!snap.targetPath.empty() && p.targetPath == snap.targetPath) {
+                return static_cast<int>(i);
+            }
+            if (!snap.aumid.empty() && ToLower(p.aumid) == ToLower(snap.aumid)) {
+                return static_cast<int>(i);
+            }
+        }
+    }
+    return -1;
+}
+
+bool DockController::AddPinnedFilePath(const std::wstring& wpath) {
+    if (wpath.empty()) return false;
+    std::wstring lower = NormalizePathLower(wpath);
+    const wchar_t* fname = PathFindFileNameW(wpath.c_str());
+    std::wstring label = fname ? fname : L"App";
+    size_t dot = label.rfind(L'.');
+    if (dot != std::wstring::npos && dot > 0) label.resize(dot);
+
+    DockItem item;
+    item.kind = DockItemKind::PinnedApp;
+    item.label = label;
+    item.targetPath = wpath;
+    if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".lnk") {
+        ShortcutInfo info;
+        if (ResolveShortcut(wpath, info)) {
+            item.resolvedExePath = NormalizePathLower(info.targetPath);
+            item.arguments = info.arguments;
+            item.workingDir = info.workingDir;
+        } else {
+            item.resolvedExePath = lower;
+        }
+    } else {
+        item.resolvedExePath = lower;
     }
 
+    // Avoid duplicate pinned entries for the same target or resolved executable
+    for (const auto& existing : config_.pinnedItems) {
+        if (existing.kind != DockItemKind::PinnedApp) continue;
+        if (NormalizePathLower(existing.targetPath) == lower) return false;
+        if (!item.resolvedExePath.empty() && !existing.resolvedExePath.empty() &&
+            existing.resolvedExePath == item.resolvedExePath) {
+            return false;
+        }
+    }
+
+    config_.pinnedItems.push_back(std::move(item));
+    return true;
+}
+
+void DockController::AddAppsViaDialog() {
+    std::vector<wchar_t> fileBuf(8192, L'\0');
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = window_.Handle();
+    ofn.lpstrFilter = L"应用程序与快捷方式 (*.exe;*.lnk)\0*.exe;*.lnk\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
+    ofn.lpstrTitle = L"选择要添加到 LiteDock 的应用或快捷方式";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT |
+                OFN_EXPLORER | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
+
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    bool added = false;
+    const wchar_t* p = fileBuf.data();
+    std::wstring first(p);
+    p += first.size() + 1;
+
+    if (*p == L'\0') {
+        // Single file selected
+        added = AddPinnedFilePath(first);
+    } else {
+        // Multiple files selected: first is directory, subsequent strings are filenames
+        while (*p != L'\0') {
+            std::wstring name(p);
+            p += name.size() + 1;
+            std::wstring full = first;
+            if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
+            full += name;
+            if (AddPinnedFilePath(full)) added = true;
+        }
+    }
+
+    if (added) {
+        configMgr_->Save(config_);
+        RebuildDisplayItems();
+        RecalculateWindowGeometry(true, false);
+    }
+}
+
+void DockController::PinRunningItem(const DockItem& snap) {
+    if (snap.targetPath.empty() && snap.aumid.empty()) return;
+
+    std::wstring targetLower = NormalizePathLower(snap.targetPath);
+    std::wstring aumidLower = ToLower(snap.aumid);
+    for (const auto& existing : config_.pinnedItems) {
+        if (existing.kind != DockItemKind::PinnedApp) continue;
+        if (!aumidLower.empty() && ToLower(existing.aumid) == aumidLower) return;
+        if (!targetLower.empty() &&
+            (existing.resolvedExePath == targetLower || NormalizePathLower(existing.targetPath) == targetLower)) {
+            return;
+        }
+    }
+
+    DockItem pinned;
+    pinned.kind = DockItemKind::PinnedApp;
+    pinned.label = snap.label;
+    pinned.targetPath = snap.targetPath;
+    pinned.resolvedExePath = targetLower;
+    pinned.aumid = snap.aumid;
+
+    config_.pinnedItems.push_back(std::move(pinned));
+    configMgr_->Save(config_);
+    RebuildDisplayItems();
+    RecalculateWindowGeometry(true, false);
+}
+
+void DockController::ChangeItemIconViaDialog(const DockItem& snap) {
+    int idx = FindPinnedIndex(snap);
+    if (idx < 0) return;
+
+    wchar_t fileBuf[MAX_PATH * 4] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = window_.Handle();
+    ofn.lpstrFilter = L"图标与图片 (*.png;*.ico;*.bmp;*.jpg;*.jpeg)\0*.png;*.ico;*.bmp;*.jpg;*.jpeg\0程序与图标库 (*.exe;*.dll)\0*.exe;*.dll\0所有文件 (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
+    ofn.lpstrTitle = L"选择自定义图标";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    config_.pinnedItems[idx].customIconPath = fileBuf;
+    configMgr_->Save(config_);
+    renderer_.GetIconCache().Clear();
+    RebuildDisplayItems();
+    StepAnimationAndRender(true);
+}
+
+void DockController::ResetItemIcon(const DockItem& snap) {
+    int idx = FindPinnedIndex(snap);
+    if (idx < 0) return;
+    if (config_.pinnedItems[idx].customIconPath.empty()) return;
+
+    config_.pinnedItems[idx].customIconPath.clear();
+    configMgr_->Save(config_);
+    renderer_.GetIconCache().Clear();
+    RebuildDisplayItems();
+    StepAnimationAndRender(true);
+}
+
+void DockController::MovePinnedItem(const DockItem& snap, int delta) {
+    int idx = FindPinnedIndex(snap);
+    if (idx < 0) return;
+    int targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= static_cast<int>(config_.pinnedItems.size())) return;
+
+    std::swap(config_.pinnedItems[idx], config_.pinnedItems[targetIdx]);
+    configMgr_->Save(config_);
+    RebuildDisplayItems();
+    StepAnimationAndRender(true);
+}
+
+void DockController::RemovePinnedItem(const DockItem& snap) {
+    int idx = FindPinnedIndex(snap);
+    if (idx < 0) return;
+
+    config_.pinnedItems.erase(config_.pinnedItems.begin() + idx);
+    configMgr_->Save(config_);
+    RebuildDisplayItems();
+    RecalculateWindowGeometry(true, false);
+}
+
+void DockController::HandleDropFiles(HDROP hDrop) {
     UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
     bool added = false;
     for (UINT i = 0; i < count; ++i) {
         wchar_t path[MAX_PATH * 2] = {};
         if (DragQueryFileW(hDrop, i, path, MAX_PATH * 2) == 0) continue;
-
-        std::wstring wpath(path);
-        std::wstring lower = NormalizePathLower(wpath);
-        const wchar_t* fname = PathFindFileNameW(wpath.c_str());
-        std::wstring label = fname ? fname : L"App";
-        size_t dot = label.rfind(L'.');
-        if (dot != std::wstring::npos) label.resize(dot);
-
-        DockItem item;
-        item.kind = DockItemKind::PinnedApp;
-        item.label = label;
-        item.targetPath = wpath;
-        if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".lnk") {
-            ShortcutInfo info;
-            if (ResolveShortcut(wpath, info)) {
-                item.resolvedExePath = NormalizePathLower(info.targetPath);
-                item.arguments = info.arguments;
-                item.workingDir = info.workingDir;
-            } else {
-                item.resolvedExePath = lower;
-            }
-        } else {
-            item.resolvedExePath = lower;
+        if (AddPinnedFilePath(path)) {
+            added = true;
         }
-
-        config_.pinnedItems.push_back(std::move(item));
-        added = true;
     }
     DragFinish(hDrop);
 
     if (added) {
         configMgr_->Save(config_);
         RebuildDisplayItems();
-        RecalculateWindowGeometry(true);
+        RecalculateWindowGeometry(true, false);
     }
 }
 

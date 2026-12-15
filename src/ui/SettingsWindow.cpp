@@ -234,7 +234,7 @@ void SettingsWindow::CreateControls() {
     addCheckPair(L"开机自动启动 LiteDock", IDC_CHK_AUTOSTART, L"隐藏 Windows 系统任务栏", IDC_CHK_HIDE_TASKBAR);
     addCheckPair(L"最大化窗口时自动隐藏", IDC_CHK_AUTOHIDE_MAX, L"全屏/游戏时完全隐藏", IDC_CHK_HIDE_FULLSCREEN);
     addCheckPair(L"隐藏时底部边缘唤出", IDC_CHK_EDGE_SUMMON, L"Win+D 显示桌面保持可见", IDC_CHK_WIN_D);
-    addCheckPair(L"悬停多窗口实时预览", IDC_CHK_PREVIEW, L"锁定图标 (防误拖/误删)", IDC_CHK_LOCK_ICONS);
+    addCheckPair(L"悬停多窗口实时预览", IDC_CHK_PREVIEW, L"锁定图标位置 (防误拖排序)", IDC_CHK_LOCK_ICONS);
 
     y += dip(16.0f);
     HWND btnJson = CreateWindowExW(0, L"BUTTON", L"打开 config.json",

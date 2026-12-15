@@ -7,18 +7,48 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
 
-    if (item && (item->kind == DockItemKind::PinnedApp || item->kind == DockItemKind::RunningApp)) {
+    if (item && item->kind == DockItemKind::StartMenu) {
+        AppendMenuW(menu, MF_STRING, IDM_ITEM_OPEN, L"打开开始菜单");
+        AppendMenuW(menu, MF_STRING, IDM_ITEM_CHANGE_ICON, L"更换图标...");
+        if (!item->customIconPath.empty()) {
+            AppendMenuW(menu, MF_STRING, IDM_ITEM_RESET_ICON, L"恢复默认图标");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    } else if (item && (item->kind == DockItemKind::PinnedApp || item->kind == DockItemKind::RunningApp)) {
         std::wstring openText = item->label.empty() ? L"打开" : (L"打开 / 切换: " + item->label);
         AppendMenuW(menu, MF_STRING, IDM_ITEM_OPEN, openText.c_str());
+        if (item->kind == DockItemKind::RunningApp) {
+            AppendMenuW(menu, MF_STRING, IDM_ITEM_PIN, L"固定到 Dock");
+        }
         if (!item->targetPath.empty()) {
             AppendMenuW(menu, MF_STRING, IDM_ITEM_RUN_ADMIN, L"以管理员身份运行");
         }
         if (item->kind == DockItemKind::PinnedApp) {
-            UINT removeFlags = MF_STRING | (config.lockIcons ? MF_GRAYED : 0);
-            AppendMenuW(menu, removeFlags, IDM_ITEM_REMOVE, L"从 Dock 移除此图标");
+            int pinnedIdx = -1;
+            for (size_t i = 0; i < config.pinnedItems.size(); ++i) {
+                const auto& p = config.pinnedItems[i];
+                if (p.kind == DockItemKind::PinnedApp &&
+                    ((!item->targetPath.empty() && p.targetPath == item->targetPath) ||
+                     (!item->aumid.empty() && _wcsicmp(p.aumid.c_str(), item->aumid.c_str()) == 0))) {
+                    pinnedIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            AppendMenuW(menu, MF_STRING, IDM_ITEM_CHANGE_ICON, L"更换图标...");
+            if (!item->customIconPath.empty()) {
+                AppendMenuW(menu, MF_STRING, IDM_ITEM_RESET_ICON, L"恢复默认图标");
+            }
+            UINT leftFlags = MF_STRING | (pinnedIdx <= 0 ? MF_GRAYED : 0);
+            UINT rightFlags = MF_STRING | (pinnedIdx < 0 || pinnedIdx + 1 >= static_cast<int>(config.pinnedItems.size()) ? MF_GRAYED : 0);
+            AppendMenuW(menu, leftFlags, IDM_ITEM_MOVE_LEFT, L"向左移动一位");
+            AppendMenuW(menu, rightFlags, IDM_ITEM_MOVE_RIGHT, L"向右移动一位");
+            AppendMenuW(menu, MF_STRING, IDM_ITEM_REMOVE, L"从 Dock 移除此图标");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
+
+    AppendMenuW(menu, MF_STRING, IDM_ADD_APP, L"添加应用到 Dock...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING, IDM_TRAY_POPUP, L"显示系统托盘内容 (Alt+T)");
     AppendMenuW(menu, MF_STRING, IDM_TRAY_PEEK, L"临时呼出完整系统任务栏");
@@ -44,7 +74,7 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
     AppendMenuW(menu, MF_STRING | (config.showReflection ? MF_CHECKED : 0),
                 IDM_TOGGLE_REFLECTION, L"显示图标镜面倒影");
     AppendMenuW(menu, MF_STRING | (config.lockIcons ? MF_CHECKED : 0),
-                IDM_TOGGLE_LOCK_ICONS, L"锁定图标 (防误拖/误删)");
+                IDM_TOGGLE_LOCK_ICONS, L"锁定图标位置 (防误拖排序)");
 
     // Submenu: custom flash alert color
     HMENU colorMenu = CreatePopupMenu();

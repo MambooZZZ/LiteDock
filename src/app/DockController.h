@@ -40,6 +40,14 @@ private:
     void HandleLeftClick(int itemIndex);
     void HandleContextMenu(POINT screenPt, int itemIndex);
     void HandleDropFiles(HDROP hDrop);
+    int FindPinnedIndex(const DockItem& snap) const;
+    bool AddPinnedFilePath(const std::wstring& wpath);
+    void AddAppsViaDialog();
+    void PinRunningItem(const DockItem& snap);
+    void ChangeItemIconViaDialog(const DockItem& snap);
+    void ResetItemIcon(const DockItem& snap);
+    void MovePinnedItem(const DockItem& snap, int delta);
+    void RemovePinnedItem(const DockItem& snap);
     void SummonFromEdge();
     void HandleShellHook(WPARAM wParam, LPARAM lParam);
     void SyncFlashingFlags();

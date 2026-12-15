@@ -63,6 +63,9 @@ ID2D1Bitmap* IconCache::GetIcon(const DockItem& item) {
     ComPtr<ID2D1Bitmap> bmp;
     if (!item.customIconPath.empty() && FileExists(item.customIconPath)) {
         bmp = LoadFromImageFile(item.customIconPath);
+        if (!bmp) {
+            bmp = LoadFromShellPath(item.customIconPath);
+        }
     }
     if (!bmp && !item.aumid.empty()) {
         bmp = LoadFromAumid(item.aumid);
@@ -204,9 +207,26 @@ ComPtr<ID2D1Bitmap> IconCache::LoadFromImageFile(const std::wstring& filePath) {
             filePath.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder))) {
         return nullptr;
     }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, &frame))) return nullptr;
-    return CreateBitmapFromWicSource(frame.Get());
+
+    // For multi-frame .ico files, pick the highest-resolution frame for crisp rendering
+    UINT frameCount = 1;
+    decoder->GetFrameCount(&frameCount);
+    ComPtr<IWICBitmapFrameDecode> bestFrame;
+    uint64_t bestArea = 0;
+    for (UINT i = 0; i < frameCount; ++i) {
+        ComPtr<IWICBitmapFrameDecode> f;
+        if (SUCCEEDED(decoder->GetFrame(i, &f)) && f) {
+            UINT w = 0, h = 0;
+            f->GetSize(&w, &h);
+            uint64_t area = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
+            if (!bestFrame || area >= bestArea) {
+                bestFrame = f;
+                bestArea = area;
+            }
+        }
+    }
+    if (!bestFrame) return nullptr;
+    return CreateBitmapFromWicSource(bestFrame.Get());
 }
 
 ComPtr<ID2D1Bitmap> IconCache::CreateBitmapFromHIcon(HICON hIcon) {

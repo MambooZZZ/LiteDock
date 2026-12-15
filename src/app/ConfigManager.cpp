@@ -146,6 +146,7 @@ bool ConfigManager::Load(DockConfig& config) {
             if (auto* a = entry.Find("arguments")) item.arguments = Utf8ToWide(a->AsString());
             if (auto* w = entry.Find("workingDir")) item.workingDir = Utf8ToWide(w->AsString());
             if (auto* i = entry.Find("customIconPath")) item.customIconPath = Utf8ToWide(i->AsString());
+            if (auto* u = entry.Find("aumid")) item.aumid = Utf8ToWide(u->AsString());
             ResolveItemExePath(item);
             config.pinnedItems.push_back(std::move(item));
         }
@@ -193,6 +194,7 @@ bool ConfigManager::Save(const DockConfig& config) const {
         if (!item.arguments.empty()) obj["arguments"] = WideToUtf8(item.arguments);
         if (!item.workingDir.empty()) obj["workingDir"] = WideToUtf8(item.workingDir);
         if (!item.customIconPath.empty()) obj["customIconPath"] = WideToUtf8(item.customIconPath);
+        if (!item.aumid.empty()) obj["aumid"] = WideToUtf8(item.aumid);
         items.push_back(std::move(obj));
     }
     root["pinnedItems"] = std::move(items);
