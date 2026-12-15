@@ -141,14 +141,33 @@ void DockController::RebuildDisplayItems() {
 
         if (item.kind == DockItemKind::PinnedApp && (!item.resolvedExePath.empty() || !item.aumid.empty())) {
             std::wstring itemAumidLower = ToLower(item.aumid);
+            std::wstring itemArgsLower = ToLower(item.arguments);
+            bool genericChromeLauncher =
+                IsChromeExePath(item.resolvedExePath) &&
+                itemArgsLower.find(L"--profile-directory") == std::wstring::npos &&
+                QueryChromeProfiles().size() >= 2;
+
             for (const auto& grp : runningGroups) {
                 // Only merge primary app windows into the pinned icon; keep auxiliary windows
                 // (e.g. WeChat image preview) as their own separate icon on the right!
+                if (grp.isAuxiliaryWindow) continue;
+
+                // Multi-profile Chrome: keep user profile windows separate on the right side
+                // so the generic pinned Chrome icon acts as the account picker / launcher.
+                if (grp.isBrowserProfile) {
+                    if (genericChromeLauncher) continue;
+                    bool matchProfileAumid = !itemAumidLower.empty() && !grp.aumid.empty() &&
+                                             ToLower(grp.aumid) == itemAumidLower;
+                    bool matchProfileArgs = !itemArgsLower.empty() && !grp.launchArgs.empty() &&
+                                            itemArgsLower.find(ToLower(grp.launchArgs)) != std::wstring::npos;
+                    if (!matchProfileAumid && !matchProfileArgs) continue;
+                }
+
                 bool matchAumid = !itemAumidLower.empty() && !grp.aumid.empty() &&
                                   ToLower(grp.aumid) == itemAumidLower;
                 bool matchExe = !item.resolvedExePath.empty() && !grp.exePathLower.empty() &&
                                 grp.exePathLower == item.resolvedExePath;
-                if (!grp.isAuxiliaryWindow && (matchAumid || matchExe)) {
+                if (matchAumid || matchExe) {
                     item.isRunning = true;
                     item.windows = grp.windows;
                     if (item.aumid.empty() && !grp.aumid.empty()) {
@@ -208,6 +227,8 @@ void DockController::RebuildDisplayItems() {
                 runItem.targetPath = grp.originalExePath;
                 runItem.resolvedExePath = grp.groupKey; // Store stable groupKey for animation matching
                 runItem.aumid = grp.aumid;
+                runItem.customIconPath = grp.customIconPath;
+                runItem.arguments = grp.launchArgs;
                 runItem.isRunning = true;
                 runItem.isExiting = false;
                 runItem.windows = grp.windows;
@@ -531,6 +552,28 @@ void DockController::StopAnimationLoop() {
     }
 }
 
+void DockController::ResetTransientAnimations() {
+    mouseInside_ = false;
+    mouseXDip_ = -1000.0f;
+    mouseYDip_ = -1000.0f;
+    hoveredIndex_ = -1;
+    previewHoverIndex_ = -1;
+    previewActiveIndex_ = -1;
+    for (auto& item : displayItems_) {
+        item.currentScale = 1.0f;
+        item.targetScale = 1.0f;
+        item.bounceTime = -1.0f;
+        item.bounceOffset = 0.0f;
+        if (item.isExiting) {
+            item.enterProgress = 0.0f;
+            item.drawAlpha = 0.0f;
+        } else {
+            item.enterProgress = 1.0f;
+            item.drawAlpha = 1.0f;
+        }
+    }
+}
+
 void DockController::StepAnimationAndRender(bool forceRender) {
     LARGE_INTEGER now = {};
     QueryPerformanceCounter(&now);
@@ -570,7 +613,9 @@ void DockController::StepAnimationAndRender(bool forceRender) {
             isDraggingPinned_ ? dragCandidateIndex_ : -1, dragCurrentXDip_);
     }
 
-    if (!stillAnimating && !isDraggingPinned_) {
+    if (stillAnimating && !autoHidden_ && !fullscreenSuppressed_) {
+        StartAnimationLoop();
+    } else if (!stillAnimating && !isDraggingPinned_) {
         StopAnimationLoop();
     }
 }
@@ -586,15 +631,12 @@ void DockController::UpdateAutoHideState() {
         showingOnDesktop_ = false;
         autoHidden_ = true;
         temporarilySummoned_ = false;
-        mouseInside_ = false;
-        hoveredIndex_ = -1;
-        previewHoverIndex_ = -1;
-        previewActiveIndex_ = -1;
         KillTimer(window_.Handle(), kSummonHideTimerId);
         KillTimer(window_.Handle(), kPreviewHoverTimerId);
         KillTimer(window_.Handle(), kPreviewHideTimerId);
         previewPopup_.Hide();
         StopAnimationLoop();
+        ResetTransientAnimations();
         edgeHide_.SetTriggerActive(false);
         window_.SetVisible(false, false);
         return;
@@ -618,6 +660,7 @@ void DockController::UpdateAutoHideState() {
         return;
     }
 
+    bool wasShowingOnDesktop = showingOnDesktop_;
     showingOnDesktop_ = false;
 
     bool hasMaximized = config_.autoHideOnMaximized &&
@@ -626,9 +669,11 @@ void DockController::UpdateAutoHideState() {
     if (hasMaximized && !temporarilySummoned_ && !mouseInside_) {
         if (!autoHidden_ || wasFullscreenSuppressed) {
             autoHidden_ = true;
+            KillTimer(window_.Handle(), kPreviewHoverTimerId);
+            KillTimer(window_.Handle(), kPreviewHideTimerId);
             previewPopup_.Hide();
-            previewActiveIndex_ = -1;
             StopAnimationLoop();
+            ResetTransientAnimations();
             window_.SetVisible(false, false);
         }
         // Only activate the bottom-edge trigger if explicitly enabled in config (disabled by default)
@@ -646,6 +691,11 @@ void DockController::UpdateAutoHideState() {
             SetWindowPos(window_.Handle(), HWND_NOTOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+    } else if (wasShowingOnDesktop && !temporarilySummoned_) {
+        // Left Win+D into a maximized window while cursor was still over the Dock:
+        // drop HWND_TOPMOST immediately so the maximized window covers the Dock and delivers WM_MOUSELEAVE.
+        SetWindowPos(window_.Handle(), HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -816,6 +866,39 @@ void DockController::HandleLeftClick(int itemIndex) {
         taskbar_.ToggleTrayPopup(anchor, config_.trayAutoRehideMs);
         SetTimer(window_.Handle(), kTrayPeekTimerId, 150, nullptr);
         StepAnimationAndRender(true);
+        return;
+    }
+
+    // Multi-profile Chrome pinned launcher:
+    // - If Chrome's native Profile Picker window (SystemProfile) is already open, focus it.
+    // - Otherwise launch chrome.exe with "--source-shortcut-location=start-menu", which reliably
+    //   opens Chrome's native "Who's using Chrome?" Profile Picker even while other profiles are running!
+    if (itemCopy.kind == DockItemKind::PinnedApp &&
+        IsChromeExePath(itemCopy.resolvedExePath) &&
+        ToLower(itemCopy.arguments).find(L"--profile-directory") == std::wstring::npos &&
+        itemCopy.windows.empty() &&
+        QueryChromeProfiles().size() >= 2) {
+        DockItem pickerLaunch = itemCopy;
+        pickerLaunch.aumid.clear();
+        // If pinned via a .lnk shortcut, invoke the resolved chrome.exe directly so lpParameters is honored
+        std::wstring targetLower = NormalizePathLower(pickerLaunch.targetPath);
+        if (targetLower.size() > 4 && targetLower.substr(targetLower.size() - 4) == L".lnk" &&
+            !pickerLaunch.resolvedExePath.empty()) {
+            pickerLaunch.targetPath = pickerLaunch.resolvedExePath;
+        }
+        if (ToLower(pickerLaunch.arguments).find(L"--source-shortcut-location") == std::wstring::npos) {
+            if (!pickerLaunch.arguments.empty()) pickerLaunch.arguments += L" ";
+            pickerLaunch.arguments += L"--source-shortcut-location=start-menu";
+        }
+        Launcher::LaunchNewInstance(pickerLaunch, false);
+        if (itemIndex >= 0 && itemIndex < static_cast<int>(displayItems_.size())) {
+            AnimationEngine::TriggerBounce(displayItems_[itemIndex], true);
+        }
+        StartAnimationLoop();
+        StepAnimationAndRender(true);
+        if (temporarilySummoned_) {
+            SetTimer(window_.Handle(), kSummonHideTimerId, 450, nullptr);
+        }
         return;
     }
 
@@ -1019,7 +1102,8 @@ int DockController::FindPinnedIndex(const DockItem& snap) const {
             return static_cast<int>(i);
         }
         if (p.kind == DockItemKind::PinnedApp) {
-            if (!snap.targetPath.empty() && p.targetPath == snap.targetPath) {
+            if (!snap.targetPath.empty() && p.targetPath == snap.targetPath &&
+                p.arguments == snap.arguments) {
                 return static_cast<int>(i);
             }
             if (!snap.aumid.empty() && ToLower(p.aumid) == ToLower(snap.aumid)) {
@@ -1055,12 +1139,16 @@ bool DockController::AddPinnedFilePath(const std::wstring& wpath) {
         item.resolvedExePath = lower;
     }
 
-    // Avoid duplicate pinned entries for the same target or resolved executable
+    // Avoid duplicate pinned entries for the same target or resolved executable (while allowing distinct browser profile shortcuts)
+    std::wstring newArgsLower = ToLower(item.arguments);
     for (const auto& existing : config_.pinnedItems) {
         if (existing.kind != DockItemKind::PinnedApp) continue;
-        if (NormalizePathLower(existing.targetPath) == lower) return false;
+        if (NormalizePathLower(existing.targetPath) == lower && ToLower(existing.arguments) == newArgsLower) {
+            return false;
+        }
         if (!item.resolvedExePath.empty() && !existing.resolvedExePath.empty() &&
-            existing.resolvedExePath == item.resolvedExePath) {
+            existing.resolvedExePath == item.resolvedExePath &&
+            ToLower(existing.arguments) == newArgsLower) {
             return false;
         }
     }
@@ -1115,8 +1203,16 @@ void DockController::PinRunningItem(const DockItem& snap) {
 
     std::wstring targetLower = NormalizePathLower(snap.targetPath);
     std::wstring aumidLower = ToLower(snap.aumid);
+    std::wstring argsLower = ToLower(snap.arguments);
+    bool isProfileSpecific = argsLower.find(L"--profile-directory") != std::wstring::npos;
+
     for (const auto& existing : config_.pinnedItems) {
         if (existing.kind != DockItemKind::PinnedApp) continue;
+        if (isProfileSpecific) {
+            if (!aumidLower.empty() && ToLower(existing.aumid) == aumidLower) return;
+            if (ToLower(existing.arguments) == argsLower) return;
+            continue;
+        }
         if (!aumidLower.empty() && ToLower(existing.aumid) == aumidLower) return;
         if (!targetLower.empty() &&
             (existing.resolvedExePath == targetLower || NormalizePathLower(existing.targetPath) == targetLower)) {
@@ -1130,6 +1226,8 @@ void DockController::PinRunningItem(const DockItem& snap) {
     pinned.targetPath = snap.targetPath;
     pinned.resolvedExePath = targetLower;
     pinned.aumid = snap.aumid;
+    pinned.arguments = snap.arguments;
+    pinned.customIconPath = snap.customIconPath;
 
     config_.pinnedItems.push_back(std::move(pinned));
     configMgr_->Save(config_);

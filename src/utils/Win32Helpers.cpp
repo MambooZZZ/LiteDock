@@ -1,10 +1,14 @@
 #include "utils/Win32Helpers.h"
+#include "utils/SimpleJson.h"
 
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <cwctype>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
 
 using Microsoft::WRL::ComPtr;
 
@@ -147,6 +151,110 @@ bool SetAutoStartEnabled(bool enabled) {
     }
     RegCloseKey(hKey);
     return ok;
+}
+
+bool IsChromeExePath(const std::wstring& normalizedExeLower) {
+    constexpr wchar_t kSuffix[] = L"\\chrome.exe";
+    const size_t sufLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
+    return normalizedExeLower.size() >= sufLen &&
+           normalizedExeLower.compare(normalizedExeLower.size() - sufLen, sufLen, kSuffix) == 0;
+}
+
+std::vector<ChromeProfileInfo> QueryChromeProfiles() {
+    static std::vector<ChromeProfileInfo> cached;
+    static FILETIME cachedMtime = {};
+    static ULONGLONG cachedSize = 0;
+    static bool hasChecked = false;
+
+    wchar_t userDataBuf[MAX_PATH * 2] = {};
+    if (ExpandEnvironmentStringsW(L"%LOCALAPPDATA%\\Google\\Chrome\\User Data", userDataBuf, MAX_PATH * 2) == 0) {
+        return {};
+    }
+    std::wstring userDataDir(userDataBuf);
+    std::wstring localStatePath = userDataDir + L"\\Local State";
+
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(localStatePath.c_str(), GetFileExInfoStandard, &fad)) {
+        cached.clear();
+        hasChecked = false;
+        return {};
+    }
+    ULONGLONG fileSize = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    if (hasChecked &&
+        fad.ftLastWriteTime.dwLowDateTime == cachedMtime.dwLowDateTime &&
+        fad.ftLastWriteTime.dwHighDateTime == cachedMtime.dwHighDateTime &&
+        fileSize == cachedSize) {
+        return cached;
+    }
+
+    std::ifstream ifs(localStatePath, std::ios::binary);
+    if (!ifs) return cached;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+
+    JsonValue root;
+    if (!JsonValue::Parse(ss.str(), root) || !root.IsObject()) {
+        // Do not advance cachedMtime/cachedSize on transient read/parse failure (e.g. Chrome mid-write)
+        return cached;
+    }
+
+    hasChecked = true;
+    cachedMtime = fad.ftLastWriteTime;
+    cachedSize = fileSize;
+
+    const JsonValue* profileObj = root.Find("profile");
+    if (!profileObj || !profileObj->IsObject()) {
+        cached.clear();
+        return {};
+    }
+    const JsonValue* infoCache = profileObj->Find("info_cache");
+    if (!infoCache || !infoCache->IsObject()) {
+        cached.clear();
+        return {};
+    }
+
+    std::unordered_map<std::wstring, ChromeProfileInfo> byDir;
+    for (const auto& [dirUtf8, val] : infoCache->AsObject()) {
+        if (!val.IsObject()) continue;
+        std::wstring dirW = Utf8ToWide(dirUtf8);
+        std::wstring dirLower = ToLower(dirW);
+        if (dirLower == L"system profile" || dirLower == L"guest profile") continue;
+
+        ChromeProfileInfo info;
+        info.directory = dirW;
+        if (auto* nameVal = val.Find("name"); nameVal && nameVal->IsString() && !nameVal->AsString().empty()) {
+            info.displayName = Utf8ToWide(nameVal->AsString());
+        } else {
+            info.displayName = dirW;
+        }
+        std::wstring icoPath = userDataDir + L"\\" + dirW + L"\\Google Profile.ico";
+        if (FileExists(icoPath)) {
+            info.iconPath = icoPath;
+        }
+        byDir[dirW] = std::move(info);
+    }
+
+    std::vector<ChromeProfileInfo> result;
+    result.reserve(byDir.size());
+
+    // Preserve Chrome's configured profile order when available
+    if (const JsonValue* orderArr = profileObj->Find("profiles_order"); orderArr && orderArr->IsArray()) {
+        for (const auto& entry : orderArr->AsArray()) {
+            if (!entry.IsString()) continue;
+            std::wstring key = Utf8ToWide(entry.AsString());
+            auto it = byDir.find(key);
+            if (it != byDir.end()) {
+                result.push_back(std::move(it->second));
+                byDir.erase(it);
+            }
+        }
+    }
+    for (auto& [k, v] : byDir) {
+        result.push_back(std::move(v));
+    }
+
+    cached = result;
+    return cached;
 }
 
 } // namespace litedock

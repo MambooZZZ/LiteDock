@@ -35,6 +35,7 @@ private:
     void RecalculateWindowGeometry(bool forceRender, bool forceResize = true);
     void StartAnimationLoop();
     void StopAnimationLoop();
+    void ResetTransientAnimations();
     void StepAnimationAndRender(bool forceRender);
     void UpdateAutoHideState();
     void HandleLeftClick(int itemIndex);

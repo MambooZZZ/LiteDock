@@ -45,8 +45,9 @@ void Launcher::FocusOrToggleWindow(HWND hwnd) {
 }
 
 void Launcher::LaunchNewInstance(const DockItem& item, bool runAsAdmin) {
-    // Support pinned UWP / MSIX apps via shell:AppsFolder\<AUMID>
-    if (!item.aumid.empty() && !runAsAdmin) {
+    // Only true UWP / MSIX AUMIDs (which contain '!') can be launched via shell:AppsFolder\<AUMID>.
+    // Win32 apps with custom AUMIDs (e.g. Chrome.UserData.SystemProfile) must launch targetPath directly.
+    if (!item.aumid.empty() && item.aumid.find(L'!') != std::wstring::npos && !runAsAdmin) {
         std::wstring appsTarget = L"shell:AppsFolder\\" + item.aumid;
         SHELLEXECUTEINFOW sei = {};
         sei.cbSize = sizeof(sei);

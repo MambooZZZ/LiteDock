@@ -109,24 +109,90 @@ std::wstring QueryProcessAumid(DWORD pid) {
     return result;
 }
 
-// Reads PKEY_AppUserModel_ID directly from the window's Shell Property Store.
-// Works reliably for Win11 UWP/MSIX apps even when minimized (Iconic=True) and CoreWindow is detached.
-std::wstring QueryWindowAumid(HWND hwnd) {
-    if (!hwnd) return {};
+struct WindowShellProps {
+    std::wstring aumid;
+    std::wstring relaunchIconPath;
+    std::wstring relaunchDisplayName;
+    std::wstring relaunchCommand;
+};
+
+std::wstring CleanIconResourcePath(std::wstring raw) {
+    if (raw.empty()) return {};
+    // Strip surrounding quotes if present
+    if (raw.size() >= 2 && raw.front() == L'"' && raw.back() == L'"') {
+        raw = raw.substr(1, raw.size() - 2);
+    }
+    // Strip trailing ",0" / ",-101" icon resource index when pointing to an image/.ico file
+    size_t comma = raw.rfind(L',');
+    if (comma != std::wstring::npos) {
+        std::wstring candidate = raw.substr(0, comma);
+        if (FileExists(candidate)) {
+            return candidate;
+        }
+    }
+    return FileExists(raw) ? raw : std::wstring{};
+}
+
+std::wstring ExtractProfileDirFromCommand(const std::wstring& cmd) {
+    if (cmd.empty()) return {};
+    std::wstring lower = ToLower(cmd);
+    const std::wstring flag = L"--profile-directory=";
+    size_t pos = lower.find(flag);
+    if (pos == std::wstring::npos) return {};
+    pos += flag.size();
+    if (pos >= cmd.size()) return {};
+    if (cmd[pos] == L'"') {
+        size_t end = cmd.find(L'"', pos + 1);
+        if (end != std::wstring::npos && end > pos + 1) {
+            return cmd.substr(pos + 1, end - pos - 1);
+        }
+    } else {
+        size_t end = cmd.find(L' ', pos);
+        return (end == std::wstring::npos) ? cmd.substr(pos) : cmd.substr(pos, end - pos);
+    }
+    return {};
+}
+
+std::wstring StripSpacesLower(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (ch != L' ') out.push_back(static_cast<wchar_t>(towlower(ch)));
+    }
+    return out;
+}
+
+// Reads PKEY_AppUserModel_* directly from the window's Shell Property Store.
+// Works reliably for Win11 UWP/MSIX apps (even minimized) and Chrome multi-profile windows.
+WindowShellProps QueryWindowShellProps(HWND hwnd) {
+    WindowShellProps props;
+    if (!hwnd) return props;
     ComPtr<IPropertyStore> store;
     if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) || !store) {
-        return {};
+        return props;
     }
-    PROPVARIANT pv;
-    PropVariantInit(&pv);
-    std::wstring result;
-    if (SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &pv))) {
-        if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0] != L'\0') {
-            result.assign(pv.pwszVal);
+
+    auto readStr = [&](const PROPERTYKEY& key) -> std::wstring {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        std::wstring out;
+        if (SUCCEEDED(store->GetValue(key, &pv))) {
+            if (pv.vt == VT_LPWSTR && pv.pwszVal && pv.pwszVal[0] != L'\0') {
+                out.assign(pv.pwszVal);
+            }
+            PropVariantClear(&pv);
         }
-        PropVariantClear(&pv);
+        return out;
+    };
+
+    props.aumid = readStr(PKEY_AppUserModel_ID);
+    props.relaunchIconPath = CleanIconResourcePath(readStr(PKEY_AppUserModel_RelaunchIconResource));
+    std::wstring disp = readStr(PKEY_AppUserModel_RelaunchDisplayNameResource);
+    if (!disp.empty() && disp.front() != L'@') {
+        props.relaunchDisplayName = std::move(disp);
     }
-    return result;
+    props.relaunchCommand = readStr(PKEY_AppUserModel_RelaunchCommand);
+    return props;
 }
 
 // When a UWP window is minimized, Windows temporarily detaches its CoreWindow to top-level with the same title.
@@ -372,7 +438,8 @@ std::vector<RunningAppGroup> WindowTracker::QueryRunningGroups() const {
 
         std::wstring exe = GetProcessImagePath(pid);
         std::wstring exeLower = NormalizePathLower(exe);
-        std::wstring aumid = QueryWindowAumid(hwnd);
+        WindowShellProps shellProps = QueryWindowShellProps(hwnd);
+        std::wstring aumid = shellProps.aumid;
 
         // Penetrate ApplicationFrameHost.exe to get the real UWP app process & AUMID (e.g. Win11 Settings)
         if (exeLower.find(L"applicationframehost.exe") != std::wstring::npos) {
@@ -400,9 +467,67 @@ std::vector<RunningAppGroup> WindowTracker::QueryRunningGroups() const {
 
         std::wstring groupKey;
         bool isAuxWindow = false;
+        bool isBrowserProfile = false;
+        std::wstring profileIconPath;
+        std::wstring profileLaunchArgs;
+        std::wstring profileLabel;
         wchar_t winTitleBuf[128] = {};
         GetWindowTextW(hwnd, winTitleBuf, 128);
         std::wstring winTitle(winTitleBuf);
+
+        // Multi-profile Chrome detection: separate each user profile with its avatar-badged icon
+        if (IsChromeExePath(exeLower)) {
+            std::wstring aumidLower = ToLower(aumid);
+            bool isProfilePicker = (aumidLower.find(L"systemprofile") != std::wstring::npos);
+            auto chromeProfiles = QueryChromeProfiles();
+            if (!isProfilePicker && chromeProfiles.size() >= 2) {
+                isBrowserProfile = true;
+                std::wstring profDir = ExtractProfileDirFromCommand(shellProps.relaunchCommand);
+
+                // Match against Chrome's Local State profiles by directory or AUMID suffix (e.g. Chrome.UserData.Profile4)
+                const ChromeProfileInfo* matchedProf = nullptr;
+                if (!profDir.empty()) {
+                    std::wstring profDirLower = ToLower(profDir);
+                    for (const auto& cp : chromeProfiles) {
+                        if (ToLower(cp.directory) == profDirLower) {
+                            matchedProf = &cp;
+                            break;
+                        }
+                    }
+                }
+                if (!matchedProf && !aumidLower.empty()) {
+                    std::wstring aumidCompact = StripSpacesLower(aumidLower);
+                    for (const auto& cp : chromeProfiles) {
+                        std::wstring dirCompact = StripSpacesLower(cp.directory);
+                        if (!dirCompact.empty() && aumidCompact.size() > dirCompact.size() &&
+                            aumidCompact[aumidCompact.size() - dirCompact.size() - 1] == L'.' &&
+                            aumidCompact.compare(aumidCompact.size() - dirCompact.size(), dirCompact.size(), dirCompact) == 0) {
+                            matchedProf = &cp;
+                            profDir = cp.directory;
+                            break;
+                        }
+                    }
+                }
+
+                if (!shellProps.relaunchIconPath.empty()) {
+                    profileIconPath = shellProps.relaunchIconPath;
+                } else if (matchedProf && !matchedProf->iconPath.empty()) {
+                    profileIconPath = matchedProf->iconPath;
+                }
+
+                if (aumidLower.find(L"guestprofile") != std::wstring::npos) {
+                    profileLaunchArgs = L"--guest";
+                    if (profileLabel.empty()) profileLabel = L"访客 - Chrome";
+                } else if (!profDir.empty()) {
+                    profileLaunchArgs = L"--profile-directory=\"" + profDir + L"\"";
+                }
+                if (!shellProps.relaunchDisplayName.empty()) {
+                    profileLabel = shellProps.relaunchDisplayName;
+                } else if (profileLabel.empty() && matchedProf && !matchedProf->displayName.empty()) {
+                    profileLabel = matchedProf->displayName + L" - Chrome";
+                }
+            }
+        }
 
         if (!aumid.empty()) {
             groupKey = L"aumid:" + ToLower(aumid);
@@ -437,13 +562,27 @@ std::vector<RunningAppGroup> WindowTracker::QueryRunningGroups() const {
             grp.exePathLower = exeLower;
             grp.originalExePath = exe;
             grp.aumid = aumid;
+            grp.customIconPath = profileIconPath;
+            grp.launchArgs = profileLaunchArgs;
             grp.isAuxiliaryWindow = isAuxWindow;
-            grp.label = isAuxWindow && !winTitle.empty() ? winTitle : ExtractNiceLabel(exe, hwnd);
+            grp.isBrowserProfile = isBrowserProfile;
+            if (!profileLabel.empty()) {
+                grp.label = profileLabel;
+            } else {
+                grp.label = isAuxWindow && !winTitle.empty() ? winTitle : ExtractNiceLabel(exe, hwnd);
+            }
             grp.windows.push_back(hwnd);
             c->indexByKey[groupKey] = c->groups.size();
             c->groups.push_back(std::move(grp));
         } else {
-            c->groups[it->second].windows.push_back(hwnd);
+            auto& existing = c->groups[it->second];
+            if (existing.customIconPath.empty() && !profileIconPath.empty()) {
+                existing.customIconPath = profileIconPath;
+            }
+            if (existing.launchArgs.empty() && !profileLaunchArgs.empty()) {
+                existing.launchArgs = profileLaunchArgs;
+            }
+            existing.windows.push_back(hwnd);
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));

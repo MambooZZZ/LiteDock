@@ -8,8 +8,8 @@
 
 // Version information shown in Windows File Properties -> Details
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,1,0,0
-PRODUCTVERSION 1,1,0,0
+FILEVERSION 1,1,1,0
+PRODUCTVERSION 1,1,1,0
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -26,12 +26,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MambooZZZ\0"
             VALUE "FileDescription", "LiteDock - Lightweight Native Windows 11 Desktop Dock\0"
-            VALUE "FileVersion", "1.1.0.0\0"
+            VALUE "FileVersion", "1.1.1.0\0"
             VALUE "InternalName", "LiteDock\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 MambooZZZ (MIT License)\0"
             VALUE "OriginalFilename", "LiteDock.exe\0"
             VALUE "ProductName", "LiteDock\0"
-            VALUE "ProductVersion", "1.1.0\0"
+            VALUE "ProductVersion", "1.1.1\0"
         END
     END
     BLOCK "VarFileInfo"

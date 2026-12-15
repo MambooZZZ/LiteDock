@@ -14,9 +14,12 @@ struct RunningAppGroup {
     std::wstring groupKey;         // Stable identity key (normalized exe path, aumid, or sub-window key)
     std::wstring exePathLower;
     std::wstring originalExePath;
-    std::wstring aumid;            // Non-empty for UWP / Packaged Win11 apps (Settings, Terminal, etc.)
+    std::wstring aumid;            // Non-empty for UWP / Packaged Win11 apps or multi-profile browsers
+    std::wstring customIconPath;   // Optional profile-badged icon (e.g. Chrome Google Profile.ico)
+    std::wstring launchArgs;       // Optional relaunch args (e.g. --profile-directory="Profile 4")
     std::wstring label;
     bool isAuxiliaryWindow = false;// True for distinct sub-windows (e.g. WeChat image preview) that shouldn't merge into pinned icon
+    bool isBrowserProfile = false; // True for Chrome multi-profile user windows (separate from generic Chrome launcher)
     std::vector<HWND> windows;
 };
 

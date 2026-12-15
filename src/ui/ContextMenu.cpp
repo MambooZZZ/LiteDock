@@ -28,7 +28,7 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
             for (size_t i = 0; i < config.pinnedItems.size(); ++i) {
                 const auto& p = config.pinnedItems[i];
                 if (p.kind == DockItemKind::PinnedApp &&
-                    ((!item->targetPath.empty() && p.targetPath == item->targetPath) ||
+                    ((!item->targetPath.empty() && p.targetPath == item->targetPath && p.arguments == item->arguments) ||
                      (!item->aumid.empty() && _wcsicmp(p.aumid.c_str(), item->aumid.c_str()) == 0))) {
                     pinnedIdx = static_cast<int>(i);
                     break;

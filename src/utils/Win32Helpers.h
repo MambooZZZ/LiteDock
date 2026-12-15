@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <string>
+#include <vector>
 
 namespace litedock {
 
@@ -19,10 +20,18 @@ struct ShortcutInfo {
     int iconIndex = 0;
 };
 
+struct ChromeProfileInfo {
+    std::wstring directory;   // e.g. L"Profile 4", L"Default"
+    std::wstring displayName; // e.g. L"Tony", L"Mambo"
+    std::wstring iconPath;    // e.g. L"...\User Data\Profile 4\Google Profile.ico"
+};
+
 bool ResolveShortcut(const std::wstring& lnkPath, ShortcutInfo& out);
 std::wstring GetProcessImagePath(DWORD pid);
 bool FileExists(const std::wstring& path);
 bool IsAutoStartEnabled();
 bool SetAutoStartEnabled(bool enabled);
+bool IsChromeExePath(const std::wstring& normalizedExeLower);
+std::vector<ChromeProfileInfo> QueryChromeProfiles();
 
 } // namespace litedock
