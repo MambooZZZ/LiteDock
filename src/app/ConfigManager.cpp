@@ -4,6 +4,8 @@
 #include "utils/Win32Helpers.h"
 
 #include <windows.h>
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 
@@ -134,6 +136,20 @@ bool ConfigManager::Load(DockConfig& config) {
 
     if (auto* v = root.Find("hideSystemTaskbar")) config.hideSystemTaskbar = v->AsBool(false);
     if (auto* v = root.Find("trayAutoRehideMs")) config.trayAutoRehideMs = v->AsInt(900);
+
+    // Clamp numeric values so malformed manual edits in config.json can never push Dock off-screen or break layout
+    auto safeFloat = [](float val, float lo, float hi, float def) {
+        if (!std::isfinite(val)) return def;
+        return std::clamp(val, lo, hi);
+    };
+    config.iconSize = safeFloat(config.iconSize, 20.0f, 96.0f, 32.0f);
+    config.magnifiedSize = safeFloat(config.magnifiedSize, config.iconSize, 128.0f, std::max(41.0f, config.iconSize));
+    config.iconSpacing = safeFloat(config.iconSpacing, 2.0f, 48.0f, 17.0f);
+    config.reflectionRatio = safeFloat(config.reflectionRatio, 0.0f, 1.0f, 0.60f);
+    config.backgroundAlpha = safeFloat(config.backgroundAlpha, 0.05f, 0.95f, 0.28f);
+    config.xOffsetPercent = safeFloat(config.xOffsetPercent, -100.0f, 100.0f, 0.0f);
+    config.bottomEdgeOffset = std::clamp(config.bottomEdgeOffset, -32, 240);
+    config.trayAutoRehideMs = std::clamp(config.trayAutoRehideMs, 250, 10000);
 
     config.pinnedItems.clear();
     if (auto* arr = root.Find("pinnedItems"); arr && arr->IsArray()) {

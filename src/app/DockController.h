@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -36,6 +37,8 @@ private:
     void StartAnimationLoop();
     void StopAnimationLoop();
     void ResetTransientAnimations();
+    void ClearMouseIfCovered();
+    void PlaceWindowBehindApps();
     void StepAnimationAndRender(bool forceRender);
     void UpdateAutoHideState();
     void HandleLeftClick(int itemIndex);
@@ -69,6 +72,7 @@ private:
     static constexpr UINT_PTR kFlashPreviewTimerId = 105;
     static constexpr UINT_PTR kPreviewHoverTimerId = 106;
     static constexpr UINT_PTR kPreviewHideTimerId = 107;
+    static constexpr UINT_PTR kFlashClearTimerId = 108;
 
     HINSTANCE hInst_ = nullptr;
     std::unique_ptr<ConfigManager> configMgr_;
@@ -88,6 +92,9 @@ private:
     std::vector<DockItem> displayItems_;
     std::vector<std::wstring> runningOrder_; // Stable order for unpinned running apps (no jumping on click)
     std::unordered_set<HWND> flashingWindows_; // Windows currently flashing for user attention (HSHELL_FLASH)
+    std::unordered_map<HWND, ULONGLONG> pendingFlashClear_; // HSHELL_REDRAW (0x0006) clear deadlines (handles FLASHW_STOP)
+    std::unordered_map<HWND, ULONGLONG> suppressedRestoreFlash_; // Single-shot Win+D restore flashes awaiting a real 2nd pulse
+    ULONGLONG lastLeftDesktopTick_ = 0;
 
     // Layout dimensions in DIP
     float winWidthDip_ = 400.0f;
@@ -107,6 +114,7 @@ private:
     bool autoHidden_ = false;
     bool fullscreenSuppressed_ = false;
     bool temporarilySummoned_ = false;
+    bool dismissSummonOnTimer_ = false;
     bool showingOnDesktop_ = false;
     bool initializedDisplay_ = false;
     bool windowDebouncePending_ = false;

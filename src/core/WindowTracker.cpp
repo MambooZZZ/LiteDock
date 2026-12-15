@@ -45,6 +45,7 @@ bool IsIgnoredSystemClass(HWND hwnd) {
            name == L"TopLevelWindowForOverflowXamlIsland" ||
            name == L"LiteDockWindowClass" ||
            name == L"LiteDockEdgeTriggerClass" ||
+           name == L"LiteDockWindowPreviewClass" ||
            name == L"LiteDockPreviewClass" ||
            name == L"LiteDockSettingsWindowClass";
 }
@@ -571,6 +572,7 @@ std::vector<RunningAppGroup> WindowTracker::QueryRunningGroups() const {
             } else {
                 grp.label = isAuxWindow && !winTitle.empty() ? winTitle : ExtractNiceLabel(exe, hwnd);
             }
+            grp.mostRecentWindow = hwnd;
             grp.windows.push_back(hwnd);
             c->indexByKey[groupKey] = c->groups.size();
             c->groups.push_back(std::move(grp));
@@ -582,10 +584,24 @@ std::vector<RunningAppGroup> WindowTracker::QueryRunningGroups() const {
             if (existing.launchArgs.empty() && !profileLaunchArgs.empty()) {
                 existing.launchArgs = profileLaunchArgs;
             }
+            // Prefer a non-minimized window as the primary restore target if the earlier one was minimized
+            if (existing.mostRecentWindow && IsIconic(existing.mostRecentWindow) && !IsIconic(hwnd)) {
+                existing.mostRecentWindow = hwnd;
+            }
             existing.windows.push_back(hwnd);
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
+
+    // Sort each group's window handles deterministically so 3+ window click-cycling visits every window
+    // (A -> B -> C -> A) instead of ping-ponging between the top 2 Z-order windows, and DWM preview cards don't jump!
+    for (auto& grp : ctx.groups) {
+        if (grp.windows.size() > 1) {
+            std::sort(grp.windows.begin(), grp.windows.end(), [](HWND a, HWND b) {
+                return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
+            });
+        }
+    }
 
     return ctx.groups;
 }

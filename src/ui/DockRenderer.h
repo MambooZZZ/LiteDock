@@ -39,9 +39,9 @@ private:
     void PresentToLayeredWindow();
 
     void DrawItemVisual(const DockItem& item, bool trayPeekActive, float opacity = 1.0f);
-    void DrawStartMenuVector(const D2D1_RECT_F& rect);
-    void DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active);
-    void DrawFallbackAppVector(const D2D1_RECT_F& rect);
+    void DrawStartMenuVector(const D2D1_RECT_F& rect, float opacity = 1.0f);
+    void DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active, float opacity = 1.0f);
+    void DrawFallbackAppVector(const D2D1_RECT_F& rect, float opacity = 1.0f);
     void DrawRunningIndicator(float centerX, float yDip, bool flashing, float flashPhase, const D2D1_COLOR_F& flashRgb, float opacity = 1.0f);
     void DrawSeparator(float centerX, float topY, float height);
     void DrawOptionalBackground(const std::vector<DockItem>& items, const DockConfig& config, float baselineYDip);

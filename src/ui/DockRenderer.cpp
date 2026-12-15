@@ -181,7 +181,7 @@ void DockRenderer::PresentToLayeredWindow() {
     UpdateLayeredWindow(hwnd_, nullptr, nullptr, &sz, memDC_, &ptSrc, 0, &bf, ULW_ALPHA);
 }
 
-void DockRenderer::DrawStartMenuVector(const D2D1_RECT_F& rect) {
+void DockRenderer::DrawStartMenuVector(const D2D1_RECT_F& rect, float opacity) {
     float w = rect.right - rect.left;
     float h = rect.bottom - rect.top;
     float pad = w * 0.10f;
@@ -190,8 +190,8 @@ void DockRenderer::DrawStartMenuVector(const D2D1_RECT_F& rect) {
     float cellH = (h - 2.0f * pad - gap) * 0.5f;
 
     D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, D2D1::ColorF(0.32f, 0.78f, 1.0f, 1.0f)},
-        {1.0f, D2D1::ColorF(0.05f, 0.48f, 0.88f, 1.0f)}
+        {0.0f, D2D1::ColorF(0.32f, 0.78f, 1.0f, opacity)},
+        {1.0f, D2D1::ColorF(0.05f, 0.48f, 0.88f, opacity)}
     };
     ComPtr<ID2D1GradientStopCollection> coll;
     ComPtr<ID2D1LinearGradientBrush> brush;
@@ -213,22 +213,22 @@ void DockRenderer::DrawStartMenuVector(const D2D1_RECT_F& rect) {
     }
 }
 
-void DockRenderer::DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active) {
+void DockRenderer::DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active, float opacity) {
     float w = rect.right - rect.left;
     float h = rect.bottom - rect.top;
     float r = w * 0.24f;
 
     D2D1_COLOR_F bgColor = active
-        ? D2D1::ColorF(0.18f, 0.58f, 0.98f, 0.90f)
-        : D2D1::ColorF(0.16f, 0.18f, 0.22f, 0.80f);
+        ? D2D1::ColorF(0.18f, 0.58f, 0.98f, 0.90f * opacity)
+        : D2D1::ColorF(0.16f, 0.18f, 0.22f, 0.80f * opacity);
     D2D1_COLOR_F borderColor = active
-        ? D2D1::ColorF(0.55f, 0.84f, 1.0f, 0.95f)
-        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f);
+        ? D2D1::ColorF(0.55f, 0.84f, 1.0f, 0.95f * opacity)
+        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f * opacity);
 
     ComPtr<ID2D1SolidColorBrush> bgBrush, borderBrush, fgBrush;
     if (FAILED(renderTarget_->CreateSolidColorBrush(bgColor, &bgBrush)) ||
         FAILED(renderTarget_->CreateSolidColorBrush(borderColor, &borderBrush)) ||
-        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.96f), &fgBrush))) {
+        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.98f, 1.0f, 0.96f * opacity), &fgBrush))) {
         return;
     }
 
@@ -262,11 +262,11 @@ void DockRenderer::DrawTrayToggleVector(const D2D1_RECT_F& rect, bool active) {
         fgBrush.Get(), stroke * 0.85f, roundStyle.Get());
 }
 
-void DockRenderer::DrawFallbackAppVector(const D2D1_RECT_F& rect) {
+void DockRenderer::DrawFallbackAppVector(const D2D1_RECT_F& rect, float opacity) {
     float r = (rect.right - rect.left) * 0.22f;
     ComPtr<ID2D1SolidColorBrush> bg, fg;
-    if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.28f, 0.34f, 0.44f, 0.90f), &bg)) ||
-        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.92f, 0.98f, 0.90f), &fg))) {
+    if (FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.28f, 0.34f, 0.44f, 0.90f * opacity), &bg)) ||
+        FAILED(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0.88f, 0.92f, 0.98f, 0.90f * opacity), &fg))) {
         return;
     }
     renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(rect, r, r), bg.Get());
@@ -280,7 +280,7 @@ void DockRenderer::DrawItemVisual(const DockItem& item, bool trayPeekActive, flo
     D2D1_RECT_F rect = D2D1::RectF(item.drawX, item.drawY, item.drawX + item.drawSize, item.drawY + item.drawSize);
 
     if (item.kind == DockItemKind::TrayToggle) {
-        DrawTrayToggleVector(rect, trayPeekActive);
+        DrawTrayToggleVector(rect, trayPeekActive, opacity);
         return;
     }
 
@@ -290,9 +290,9 @@ void DockRenderer::DrawItemVisual(const DockItem& item, bool trayPeekActive, flo
     }
 
     if (item.kind == DockItemKind::StartMenu) {
-        DrawStartMenuVector(rect);
+        DrawStartMenuVector(rect, opacity);
     } else {
-        DrawFallbackAppVector(rect);
+        DrawFallbackAppVector(rect, opacity);
     }
 }
 

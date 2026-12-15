@@ -84,19 +84,37 @@ bool Launcher::ActivateOrLaunch(const DockItem& item, bool singleInstance) {
     }
 
     if ((singleInstance || item.kind == DockItemKind::RunningApp) && !item.windows.empty()) {
-        // Pick first valid window; if multiple windows exist and foreground is one of them, cycle to next
-        HWND fg = GetForegroundWindow();
-        if (item.windows.size() > 1) {
-            for (size_t i = 0; i < item.windows.size(); ++i) {
-                if (item.windows[i] == fg) {
-                    HWND next = item.windows[(i + 1) % item.windows.size()];
-                    FocusOrToggleWindow(next);
-                    return false;
-                }
+        std::vector<HWND> liveWindows;
+        liveWindows.reserve(item.windows.size());
+        for (HWND h : item.windows) {
+            if (h && IsWindow(h)) {
+                liveWindows.push_back(h);
             }
         }
-        FocusOrToggleWindow(item.windows.front());
-        return false;
+
+        if (!liveWindows.empty()) {
+            HWND fg = GetForegroundWindow();
+            if (liveWindows.size() > 1) {
+                for (size_t i = 0; i < liveWindows.size(); ++i) {
+                    if (liveWindows[i] == fg) {
+                        HWND next = liveWindows[(i + 1) % liveWindows.size()];
+                        FocusOrToggleWindow(next);
+                        return false;
+                    }
+                }
+            }
+            HWND target = (item.mostRecentWindow && IsWindow(item.mostRecentWindow))
+                              ? item.mostRecentWindow
+                              : liveWindows.front();
+            FocusOrToggleWindow(target);
+            return false;
+        }
+
+        // All previously tracked windows closed right before the click:
+        // if this was a RunningApp icon, do nothing; if PinnedApp, fall through to launch a fresh instance!
+        if (item.kind == DockItemKind::RunningApp) {
+            return false;
+        }
     }
 
     LaunchNewInstance(item, false);

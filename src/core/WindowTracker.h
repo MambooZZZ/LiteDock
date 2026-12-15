@@ -20,6 +20,7 @@ struct RunningAppGroup {
     std::wstring label;
     bool isAuxiliaryWindow = false;// True for distinct sub-windows (e.g. WeChat image preview) that shouldn't merge into pinned icon
     bool isBrowserProfile = false; // True for Chrome multi-profile user windows (separate from generic Chrome launcher)
+    HWND mostRecentWindow = nullptr; // First encountered (highest Z-order) window of this group
     std::vector<HWND> windows;
 };
 

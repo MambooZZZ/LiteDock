@@ -36,10 +36,15 @@ ID2D1Bitmap* IconCache::GetIcon(const DockItem& item) {
     }
 
     std::wstring cacheKey;
+    const bool isPackagedAumid = (!item.aumid.empty() && item.aumid.find(L'!') != std::wstring::npos);
     if (!item.customIconPath.empty()) {
         cacheKey = L"img:" + NormalizePathLower(item.customIconPath);
     } else if (item.kind == DockItemKind::StartMenu) {
         return nullptr;
+    } else if (isPackagedAumid) {
+        cacheKey = L"aumid:" + ToLower(item.aumid);
+    } else if (item.kind == DockItemKind::PinnedApp && !item.targetPath.empty()) {
+        cacheKey = L"path:" + NormalizePathLower(item.targetPath);
     } else if (!item.aumid.empty()) {
         cacheKey = L"aumid:" + ToLower(item.aumid);
     } else if (item.kind == DockItemKind::RunningApp && !item.resolvedExePath.empty()) {

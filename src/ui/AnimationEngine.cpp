@@ -76,18 +76,33 @@ bool AnimationEngine::Update(
     // and icons 2+ slots away remain completely untouched.
     const float waveRadius = stepUnit * 1.55f;
 
-    // 1. Compute resting centers to evaluate wave targets stably without jitter feedback loops
-    float restingTotal = ComputeRestingWidthDip(items, config);
+    // 1. Compute unmagnified slot centers (weighted by enter/exit slotFactor so magnification wave
+    //    tracks sliding icons smoothly during app open/close transitions without feedback jitter)
+    float restingTotal = 0.0f;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].kind == DockItemKind::Separator) {
+            restingTotal += kSeparatorWidthDip;
+            if (i + 1 < items.size()) restingTotal += config.iconSpacing;
+        } else {
+            float sf = (items[i].enterProgress >= 1.0f) ? 1.0f : EaseOutCubic(items[i].enterProgress);
+            restingTotal += config.iconSize * sf;
+            if (i + 1 < items.size()) restingTotal += config.iconSpacing * sf;
+        }
+    }
     float cursorX = (windowWidthDip - restingTotal) * 0.5f;
 
     bool anyAnimating = false;
     // Snappier exponential damping for crisp, responsive feel
     const float smoothFactor = 1.0f - std::exp(-clampedDt * 36.0f);
 
-    for (auto& item : items) {
-        float baseW = (item.kind == DockItemKind::Separator) ? kSeparatorWidthDip : config.iconSize;
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        auto& item = items[idx];
+        float sf = (item.kind == DockItemKind::Separator || item.enterProgress >= 1.0f)
+                       ? 1.0f
+                       : EaseOutCubic(item.enterProgress);
+        float baseW = ((item.kind == DockItemKind::Separator) ? kSeparatorWidthDip : config.iconSize) * sf;
         float restCenterX = cursorX + baseW * 0.5f;
-        cursorX += baseW + config.iconSpacing;
+        cursorX += baseW + ((idx + 1 < items.size()) ? (config.iconSpacing * sf) : 0.0f);
 
         if (item.kind == DockItemKind::Separator) {
             item.targetScale = 1.0f;

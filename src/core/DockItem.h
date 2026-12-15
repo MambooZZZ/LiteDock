@@ -28,7 +28,8 @@ struct DockItem {
     bool isRunning = false;
     bool isFlashing = false;
     bool isExiting = false;        // True while playing smooth close/shrink-out animation
-    std::vector<HWND> windows;
+    HWND mostRecentWindow = nullptr; // Topmost Z-order window in this group for initial activation
+    std::vector<HWND> windows;     // Stably ordered windows for deterministic cycling & preview cards
 
     // Animation state (in DIP)
     float currentScale = 1.0f;

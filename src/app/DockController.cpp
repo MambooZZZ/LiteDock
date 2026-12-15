@@ -70,8 +70,19 @@ bool DockController::Initialize(HINSTANCE hInst) {
 
     previewPopup_.Initialize(
         hInst_,
-        [](HWND targetHwnd) {
+        [this](HWND targetHwnd) {
+            previewActiveIndex_ = -1;
             Launcher::FocusOrToggleWindow(targetHwnd);
+            if (temporarilySummoned_) {
+                temporarilySummoned_ = false;
+                dismissSummonOnTimer_ = false;
+                KillTimer(window_.Handle(), kSummonHideTimerId);
+            }
+            UpdateAutoHideState();
+            if (window_.Handle() && !windowDebouncePending_) {
+                windowDebouncePending_ = true;
+                SetTimer(window_.Handle(), kWindowDebounceTimerId, 80, nullptr);
+            }
         },
         [this](HWND targetHwnd) {
             if (targetHwnd && IsWindow(targetHwnd)) {
@@ -169,6 +180,7 @@ void DockController::RebuildDisplayItems() {
                                 grp.exePathLower == item.resolvedExePath;
                 if (matchAumid || matchExe) {
                     item.isRunning = true;
+                    item.mostRecentWindow = grp.mostRecentWindow;
                     item.windows = grp.windows;
                     if (item.aumid.empty() && !grp.aumid.empty()) {
                         item.aumid = grp.aumid;
@@ -187,21 +199,25 @@ void DockController::RebuildDisplayItems() {
     next.push_back(std::move(sep));
 
     // 3. Unpinned running applications in STABLE first-seen order (with smooth enter & exit animations)
+    const bool dockHiddenNow = autoHidden_ || fullscreenSuppressed_;
     bool anyTransitionStarted = false;
     if (config_.showRunningApps) {
-        // Index old running items so closed ones can animate smoothly out in-place
+        // Index old running items so closed ones can animate smoothly out in-place (only when Dock is visible)
         std::unordered_map<std::wstring, const DockItem*> oldRunningByKey;
-        for (const auto& oi : displayItems_) {
-            if (oi.kind == DockItemKind::RunningApp && !oi.resolvedExePath.empty()) {
-                oldRunningByKey[oi.resolvedExePath] = &oi;
+        if (!dockHiddenNow) {
+            for (const auto& oi : displayItems_) {
+                if (oi.kind == DockItemKind::RunningApp && !oi.resolvedExePath.empty()) {
+                    oldRunningByKey[oi.resolvedExePath] = &oi;
+                }
             }
         }
 
-        // Remove keys that matched a pinned app OR have already finished exiting
+        // Remove keys that matched a pinned app OR have already finished exiting (or immediately if Dock is hidden)
         runningOrder_.erase(
             std::remove_if(runningOrder_.begin(), runningOrder_.end(), [&](const std::wstring& key) {
                 if (matchedGroupKeys.count(key) > 0) return true;
                 if (groupByKey.find(key) != groupByKey.end()) return false;
+                if (dockHiddenNow) return true;
                 auto oldIt = oldRunningByKey.find(key);
                 if (oldIt == oldRunningByKey.end()) return true;
                 return oldIt->second->isExiting && oldIt->second->enterProgress <= 0.001f;
@@ -231,15 +247,17 @@ void DockController::RebuildDisplayItems() {
                 runItem.arguments = grp.launchArgs;
                 runItem.isRunning = true;
                 runItem.isExiting = false;
+                runItem.mostRecentWindow = grp.mostRecentWindow;
                 runItem.windows = grp.windows;
                 next.push_back(std::move(runItem));
-            } else {
+            } else if (!dockHiddenNow) {
                 // Keep closed item in-place temporarily so it plays a smooth shrink & fade-out animation
                 auto oldIt = oldRunningByKey.find(key);
                 if (oldIt != oldRunningByKey.end() && oldIt->second->enterProgress > 0.001f) {
                     DockItem exiting = *oldIt->second;
                     exiting.isExiting = true;
                     exiting.isRunning = false;
+                    exiting.mostRecentWindow = nullptr;
                     exiting.windows.clear();
                     anyTransitionStarted = true;
                     next.push_back(std::move(exiting));
@@ -262,7 +280,10 @@ void DockController::RebuildDisplayItems() {
         bool matchedOld = false;
         for (const auto& oi : displayItems_) {
             if (ni.kind == oi.kind &&
-                ((ni.kind == DockItemKind::PinnedApp && ni.targetPath == oi.targetPath) ||
+                ((ni.kind == DockItemKind::PinnedApp &&
+                  ni.targetPath == oi.targetPath &&
+                  ni.arguments == oi.arguments &&
+                  ni.aumid == oi.aumid) ||
                  (ni.kind == DockItemKind::RunningApp && ni.resolvedExePath == oi.resolvedExePath) ||
                  (ni.kind == DockItemKind::StartMenu) ||
                  (ni.kind == DockItemKind::TrayToggle))) {
@@ -275,47 +296,69 @@ void DockController::RebuildDisplayItems() {
                 ni.bounceHeight = oi.bounceHeight;
                 ni.bounceCount = oi.bounceCount;
                 matchedOld = true;
-                if (oi.isExiting) {
+                if (oi.isExiting && !dockHiddenNow) {
                     anyTransitionStarted = true; // Re-opened mid-exit: smoothly expand back
                 }
                 break;
             }
         }
-        if (!matchedOld && initializedDisplay_ && ni.kind == DockItemKind::RunningApp) {
+        if (!matchedOld && initializedDisplay_ && ni.kind == DockItemKind::RunningApp && !dockHiddenNow) {
             ni.enterProgress = 0.0f;
             ni.drawAlpha = 0.0f;
             anyTransitionStarted = true;
         }
     }
 
+    bool layoutChanged = (next.size() != displayItems_.size());
+    if (!layoutChanged) {
+        for (size_t i = 0; i < next.size(); ++i) {
+            if (next[i].kind != displayItems_[i].kind ||
+                next[i].isRunning != displayItems_[i].isRunning ||
+                next[i].isExiting != displayItems_[i].isExiting ||
+                next[i].targetPath != displayItems_[i].targetPath ||
+                next[i].resolvedExePath != displayItems_[i].resolvedExePath ||
+                next[i].customIconPath != displayItems_[i].customIconPath) {
+                layoutChanged = true;
+                break;
+            }
+        }
+    }
+
     displayItems_ = std::move(next);
     initializedDisplay_ = true;
 
+    // Keep item drawX/drawY positions valid at all times (even when Dock is hidden) so Alt+T tray anchor stays exact
+    animator_.Update(displayItems_, config_, winWidthDip_, baselineYDip_, mouseInside_, mouseXDip_, 0.001f);
+
     SyncFlashingFlags();
 
-    if (anyTransitionStarted) {
+    // When parked silently behind a maximized window on the desktop layer, refresh the cached bitmap ONCE
+    // whenever the icon list actually changes so Win+D always reveals up-to-date icons on frame 0 (0% idle CPU).
+    if (dockHiddenNow && !fullscreenSuppressed_ && window_.IsDesktopAnchored() && window_.IsVisible() && layoutChanged) {
+        StepAnimationAndRender(true);
+    }
+
+    // If live preview popup is open and its target windows changed or closed externally, sync or dismiss it
+    if (previewPopup_.IsVisible()) {
+        if (previewActiveIndex_ >= 0 && previewActiveIndex_ < static_cast<int>(displayItems_.size()) &&
+            !displayItems_[previewActiveIndex_].isExiting &&
+            !displayItems_[previewActiveIndex_].windows.empty()) {
+            ShowPreviewForItem(previewActiveIndex_);
+        } else {
+            previewPopup_.Hide();
+            previewActiveIndex_ = -1;
+        }
+    }
+
+    if (anyTransitionStarted && !dockHiddenNow) {
         StartAnimationLoop();
     }
 }
 
 bool DockController::IsShowDesktopActive(HWND ignoreDockHwnd) {
     // Locate the desktop shell window that owns SHELLDLL_DefView (Progman or a raised WorkerW)
-    HWND desktopHost = nullptr;
+    HWND desktopHost = DockWindow::FindDesktopShellHost();
     HWND progman = FindWindowW(L"Progman", nullptr);
-    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
-        desktopHost = progman;
-    } else {
-        EnumWindows([](HWND h, LPARAM lParam) -> BOOL {
-            wchar_t cls[32] = {};
-            if (GetClassNameW(h, cls, 32) > 0 && wcscmp(cls, L"WorkerW") == 0) {
-                if (FindWindowExW(h, nullptr, L"SHELLDLL_DefView", nullptr)) {
-                    *reinterpret_cast<HWND*>(lParam) = h;
-                    return FALSE;
-                }
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&desktopHost));
-    }
 
     HWND fg = GetForegroundWindow();
     if (fg) {
@@ -389,19 +432,64 @@ void DockController::HandleShellHook(WPARAM wParam, LPARAM lParam) {
     HWND target = reinterpret_cast<HWND>(lParam);
     if (!target || target == window_.Handle()) return;
 
-    // HSHELL_FLASH == 0x8006 (HSHELL_REDRAW | HSHELL_HIGHBIT)
+    // HSHELL_REDRAW == 0x0006, HSHELL_FLASH == 0x8006 (HSHELL_REDRAW | HSHELL_HIGHBIT)
+    constexpr WPARAM kHshellRedraw = HSHELL_REDRAW;
     constexpr WPARAM kHshellFlash = 0x8006;
+    const ULONGLONG now = GetTickCount64();
+
     if (wParam == kHshellFlash) {
         if (target != GetForegroundWindow() && IsWindow(target)) {
+            pendingFlashClear_.erase(target);
+
+            // When leaving Win+D (Show Desktop), Explorer mass-restores background Chromium/Electron windows
+            // (Edge, Chrome, Antigravity), which triggers Windows Foreground Lock to start a 7-pulse FlashWindowEx
+            // (~530ms ON/OFF period, ~1060ms between ON pulses) on the background restored windows.
+            // If a window's flash sequence begins inside the 600ms post-Win+D restore burst, silently swallow
+            // the entire continuous pulse train (sliding 1600ms window); once silent for >1600ms, suppression
+            // expires automatically so any future genuine alert lights up immediately!
+            auto supIt = suppressedRestoreFlash_.find(target);
+            if (supIt != suppressedRestoreFlash_.end()) {
+                if ((now - supIt->second) < 1600) {
+                    supIt->second = now;
+                    return;
+                }
+                suppressedRestoreFlash_.erase(supIt);
+            }
+            bool inDesktopRestoreBurst = (lastLeftDesktopTick_ != 0 && (now - lastLeftDesktopTick_) < 600);
+            if (inDesktopRestoreBurst && flashingWindows_.count(target) == 0) {
+                suppressedRestoreFlash_[target] = now;
+                return;
+            }
+
             flashingWindows_.insert(target);
             SyncFlashingFlags();
             if (!autoHidden_ && !fullscreenSuppressed_) {
                 StepAnimationAndRender(true);
             }
         }
+    } else if (wParam == kHshellRedraw) {
+        // Real FlashWindowEx alternates 0x8006 (ON) and 0x0006 (OFF) every ~500ms, then ends on 0x8006 until
+        // FLASHW_STOP (which sends a final 0x0006 with no subsequent 0x8006). Keep suppressedRestoreFlash_
+        // intact across OFF pulses, and also seed suppression if a Win+D background restore begins on the
+        // 0x0006 OFF phase (so its first 0x8006 arriving ~530ms later is always caught with >1000ms margin!).
+        bool inDesktopRestoreBurst = (lastLeftDesktopTick_ != 0 && (now - lastLeftDesktopTick_) < 600);
+        if (inDesktopRestoreBurst && target != GetForegroundWindow() && flashingWindows_.count(target) == 0) {
+            suppressedRestoreFlash_[target] = now;
+        }
+        if (flashingWindows_.count(target) > 0 && window_.Handle()) {
+            pendingFlashClear_[target] = now + 800;
+            SetTimer(window_.Handle(), kFlashClearTimerId, 820, nullptr);
+        }
     } else if (wParam == HSHELL_WINDOWACTIVATED ||
                wParam == HSHELL_RUDEAPPACTIVATED ||
                wParam == HSHELL_WINDOWDESTROYED) {
+        if ((wParam == HSHELL_WINDOWACTIVATED || wParam == HSHELL_RUDEAPPACTIVATED) && showingOnDesktop_) {
+            // Immediately record the exact millisecond we leave Win+D (before the 60ms debounce timer runs)
+            // so background Chromium restore flashes arriving 8-20ms later are caught on pulse #1!
+            lastLeftDesktopTick_ = now;
+        }
+        pendingFlashClear_.erase(target);
+        suppressedRestoreFlash_.erase(target);
         if (flashingWindows_.erase(target) > 0) {
             SyncFlashingFlags();
             if (!autoHidden_ && !fullscreenSuppressed_) {
@@ -458,15 +546,17 @@ void DockController::EndDragReorder(bool commit) {
         dragCandidateIndex_ = -1;
         return;
     }
+    isDraggingPinned_ = false;
+    dragCandidateIndex_ = -1;
     if (GetCapture() == window_.Handle()) {
         ReleaseCapture();
     }
-    isDraggingPinned_ = false;
-    dragCandidateIndex_ = -1;
     if (commit) {
         configMgr_->Save(config_);
     }
-    StepAnimationAndRender(true);
+    if (!autoHidden_ && !fullscreenSuppressed_) {
+        StepAnimationAndRender(true);
+    }
 }
 
 void DockController::RecalculateWindowGeometry(bool forceRender, bool forceResize) {
@@ -510,23 +600,48 @@ void DockController::RecalculateWindowGeometry(bool forceRender, bool forceResiz
     xPx = std::clamp(xPx, static_cast<int>(monitor_.monitorRect.left),
                      std::max(static_cast<int>(monitor_.monitorRect.left), static_cast<int>(monitor_.monitorRect.right) - wPx));
 
-    // When the Windows taskbar is visibly shown (and not just peeking) on the SAME monitor,
+    // When the Windows taskbar is visibly shown (and not just peeking) on the SAME monitor (primary or secondary),
     // sit cleanly above its actual top edge; when hidden, sit flush against the physical bottom edge.
     int anchorBottom = monitor_.monitorRect.bottom;
-    HWND trayHwnd = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (monitor_.isPrimary && !config_.hideSystemTaskbar && !taskbar_.IsPeeking() &&
-        trayHwnd && IsWindowVisible(trayHwnd)) {
-        RECT trayRc = {};
-        if (GetWindowRect(trayHwnd, &trayRc) &&
-            trayRc.top > monitor_.monitorRect.top + 100 &&
-            trayRc.top < monitor_.monitorRect.bottom) {
-            anchorBottom = trayRc.top;
-        }
+    if (!config_.hideSystemTaskbar && !taskbar_.IsPeeking()) {
+        struct BarCheck {
+            HMONITOR targetMon;
+            LONG monTop;
+            LONG monBottom;
+            int bestTop;
+        } bc{monitor_.handle, monitor_.monitorRect.top, monitor_.monitorRect.bottom, anchorBottom};
+
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<BarCheck*>(lp);
+            if (!IsWindowVisible(h)) return TRUE;
+            wchar_t cls[64] = {};
+            if (GetClassNameW(h, cls, 64) <= 0) return TRUE;
+            if (wcscmp(cls, L"Shell_TrayWnd") != 0 && wcscmp(cls, L"Shell_SecondaryTrayWnd") != 0) {
+                return TRUE;
+            }
+            if (c->targetMon && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != c->targetMon) {
+                return TRUE;
+            }
+            RECT barRc = {};
+            if (GetWindowRect(h, &barRc) &&
+                barRc.top > c->monTop + 100 &&
+                barRc.top < c->monBottom &&
+                barRc.top < c->bestTop) {
+                c->bestTop = barRc.top;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&bc));
+        anchorBottom = bc.bestTop;
     }
     int yPx = anchorBottom - hPx - config_.bottomEdgeOffset;
 
-    bool shouldBeTopMost = temporarilySummoned_ || showingOnDesktop_;
+    bool shouldBeTopMost = temporarilySummoned_ || (showingOnDesktop_ && !window_.IsDesktopAnchored());
     window_.MoveAndResize(xPx, yPx, wPx, hPx, shouldBeTopMost);
+    if (!shouldBeTopMost && window_.IsVisible()) {
+        if (!config_.keepVisibleOnShowDesktop || !window_.SetDesktopAnchored(!showingOnDesktop_)) {
+            PlaceWindowBehindApps();
+        }
+    }
     renderer_.Resize(static_cast<UINT>(wPx), static_cast<UINT>(hPx), monitor_.dpi);
     edgeHide_.UpdateMonitorRect(monitor_.monitorRect);
 
@@ -553,6 +668,10 @@ void DockController::StopAnimationLoop() {
 }
 
 void DockController::ResetTransientAnimations() {
+    if (isDraggingPinned_) {
+        EndDragReorder(true);
+    }
+    dragCandidateIndex_ = -1;
     mouseInside_ = false;
     mouseXDip_ = -1000.0f;
     mouseYDip_ = -1000.0f;
@@ -572,6 +691,65 @@ void DockController::ResetTransientAnimations() {
             item.drawAlpha = 1.0f;
         }
     }
+}
+
+void DockController::ClearMouseIfCovered() {
+    HWND dockHwnd = window_.Handle();
+    if (!dockHwnd || !mouseInside_) return;
+    POINT pt = {};
+    if (GetCursorPos(&pt) && WindowFromPoint(pt) != dockHwnd) {
+        mouseInside_ = false;
+        mouseXDip_ = -1000.0f;
+        mouseYDip_ = -1000.0f;
+        hoveredIndex_ = -1;
+        previewHoverIndex_ = -1;
+        KillTimer(dockHwnd, kPreviewHoverTimerId);
+        previewPopup_.Hide();
+        previewActiveIndex_ = -1;
+        StartAnimationLoop();
+    }
+}
+
+void DockController::PlaceWindowBehindApps() {
+    HWND dockHwnd = window_.Handle();
+    if (!dockHwnd) return;
+
+    // Locate the desktop shell window (Progman or WorkerW owning SHELLDLL_DefView)
+    HWND desktopHost = DockWindow::FindDesktopShellHost();
+
+    // Find the bottommost visible non-topmost normal user app window above the desktop layer
+    HWND lastNormalApp = nullptr;
+    for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (desktopHost && h == desktopHost) break;
+        if (h == dockHwnd) continue;
+        if (!IsWindowVisible(h) || IsIconic(h)) continue;
+        LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if (ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) continue;
+        if (WindowTracker::IsUserAppWindow(h, dockHwnd)) {
+            lastNormalApp = h;
+        }
+    }
+
+    // First strip WS_EX_TOPMOST if set (attach thread input so Windows Foreground Lock never blocks demotion)
+    LONG_PTR dockEx = GetWindowLongPtrW(dockHwnd, GWL_EXSTYLE);
+    if (dockEx & WS_EX_TOPMOST) {
+        HWND fg = GetForegroundWindow();
+        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        DWORD curTid = GetCurrentThreadId();
+        bool attached = (fgTid != 0 && fgTid != curTid) ? (AttachThreadInput(curTid, fgTid, TRUE) != FALSE) : false;
+        SetWindowPos(dockHwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (attached) AttachThreadInput(curTid, fgTid, FALSE);
+    }
+
+    // Insert strictly below the bottommost visible normal app window (guaranteed above desktop wallpaper)
+    if (lastNormalApp && GetWindow(lastNormalApp, GW_HWNDNEXT) != dockHwnd) {
+        SetWindowPos(dockHwnd, lastNormalApp, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    // If a newly opened app window now covers the stationary cursor, clear mouseInside_ without waiting for mouse move
+    ClearMouseIfCovered();
 }
 
 void DockController::StepAnimationAndRender(bool forceRender) {
@@ -628,9 +806,13 @@ void DockController::UpdateAutoHideState() {
                          windowTracker_.HasFullscreenAppOnMonitor(monitor_.handle);
     if (hasFullscreen) {
         fullscreenSuppressed_ = true;
-        showingOnDesktop_ = false;
+        if (showingOnDesktop_) {
+        lastLeftDesktopTick_ = GetTickCount64();
+    }
+    showingOnDesktop_ = false;
         autoHidden_ = true;
         temporarilySummoned_ = false;
+        dismissSummonOnTimer_ = false;
         KillTimer(window_.Handle(), kSummonHideTimerId);
         KillTimer(window_.Handle(), kPreviewHoverTimerId);
         KillTimer(window_.Handle(), kPreviewHideTimerId);
@@ -648,54 +830,78 @@ void DockController::UpdateAutoHideState() {
     bool showDesktop = config_.keepVisibleOnShowDesktop && IsShowDesktopActive(window_.Handle());
 
     if (showDesktop) {
-        // Win+D raises WorkerW above all non-topmost windows; elevate Dock to HWND_TOPMOST
-        // while viewing desktop so it stays crisp and visible on top of the wallpaper!
+        // When anchored as an owned window of Progman/WorkerW (desktop shell host), Windows raises and lowers
+        // LiteDock ATOMICALLY in the exact same kernel/DWM frame as the desktop on Win+D -> 0ms latency, zero blink!
+        bool wasHidden = autoHidden_ || wasFullscreenSuppressed || !window_.IsVisible();
         showingOnDesktop_ = true;
         autoHidden_ = false;
         temporarilySummoned_ = false;
+        dismissSummonOnTimer_ = false;
         edgeHide_.SetTriggerActive(false);
-        window_.SetVisible(true, true);
-        SyncFlashingFlags();
-        StepAnimationAndRender(true);
+
+        if (wasHidden) {
+            SyncFlashingFlags();
+            StepAnimationAndRender(true);
+        }
+        if (!window_.SetDesktopAnchored(false)) {
+            // Fallback only if desktop shell host is unavailable
+            window_.SetVisible(true, true);
+        }
+        if (!wasHidden) {
+            SyncFlashingFlags();
+        }
         return;
     }
 
-    bool wasShowingOnDesktop = showingOnDesktop_;
+    if (showingOnDesktop_) {
+        lastLeftDesktopTick_ = GetTickCount64();
+    }
     showingOnDesktop_ = false;
 
     bool hasMaximized = config_.autoHideOnMaximized &&
                         windowTracker_.HasMaximizedWindowOnMonitor(monitor_.handle);
 
-    if (hasMaximized && !temporarilySummoned_ && !mouseInside_) {
-        if (!autoHidden_ || wasFullscreenSuppressed) {
-            autoHidden_ = true;
-            KillTimer(window_.Handle(), kPreviewHoverTimerId);
-            KillTimer(window_.Handle(), kPreviewHideTimerId);
-            previewPopup_.Hide();
-            StopAnimationLoop();
-            ResetTransientAnimations();
+    // Hide unconditionally when a maximized window is active unless explicitly edge-summoned.
+    // When keepVisibleOnShowDesktop is enabled, keep Dock parked on the desktop shell layer (strictly behind
+    // every maximized/normal app, 100% click-proof, 0% idle CPU) so Win+D reveals it atomically on frame 0!
+    if (hasMaximized && !temporarilySummoned_) {
+        bool enteringHidden = !autoHidden_ || wasFullscreenSuppressed || !window_.IsVisible();
+        autoHidden_ = true;
+        KillTimer(window_.Handle(), kPreviewHoverTimerId);
+        KillTimer(window_.Handle(), kPreviewHideTimerId);
+        previewPopup_.Hide();
+        StopAnimationLoop();
+        ResetTransientAnimations();
+
+        if (config_.keepVisibleOnShowDesktop && DockWindow::FindDesktopShellHost() != nullptr) {
+            if (enteringHidden) {
+                // Paint one crisp resting frame while tucked behind the maximized app (zero stale bounce/hover!)
+                StepAnimationAndRender(true);
+            }
+            window_.SetDesktopAnchored(true);
+        } else if (enteringHidden || window_.IsVisible()) {
             window_.SetVisible(false, false);
         }
         // Only activate the bottom-edge trigger if explicitly enabled in config (disabled by default)
         edgeHide_.SetTriggerActive(config_.edgeSummonWhenHidden);
     } else if (!hasMaximized) {
+        bool wasHidden = autoHidden_ || wasFullscreenSuppressed || !window_.IsVisible();
         temporarilySummoned_ = false;
+        dismissSummonOnTimer_ = false;
         edgeHide_.SetTriggerActive(false);
-        if (autoHidden_ || !window_.IsVisible()) {
+        if (wasHidden) {
             autoHidden_ = false;
-            window_.SetVisible(true, false);
             SyncFlashingFlags();
             StepAnimationAndRender(true);
-        } else {
-            // Return to normal Z-order when leaving Show Desktop with non-maximized windows
-            SetWindowPos(window_.Handle(), HWND_NOTOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-    } else if (wasShowingOnDesktop && !temporarilySummoned_) {
-        // Left Win+D into a maximized window while cursor was still over the Dock:
-        // drop HWND_TOPMOST immediately so the maximized window covers the Dock and delivers WM_MOUSELEAVE.
-        SetWindowPos(window_.Handle(), HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (config_.keepVisibleOnShowDesktop && window_.SetDesktopAnchored(true)) {
+            ClearMouseIfCovered();
+        } else {
+            if (wasHidden) {
+                window_.SetVisible(true, false);
+            }
+            PlaceWindowBehindApps();
+        }
     }
 }
 
@@ -711,6 +917,7 @@ void DockController::SummonFromEdge() {
     }
     autoHidden_ = false;
     temporarilySummoned_ = true;
+    dismissSummonOnTimer_ = false;
     edgeHide_.SetTriggerActive(false);
     window_.SetVisible(true, true);
     SyncFlashingFlags();
@@ -727,6 +934,10 @@ POINT DockController::GetTrayButtonAnchorScreenPt() const {
                 pt.x = static_cast<LONG>(std::round((item.drawX + item.drawSize * 0.5f) * monitor_.scale));
                 pt.y = static_cast<LONG>(std::round(item.drawY * monitor_.scale));
                 ClientToScreen(window_.Handle(), &pt);
+                if (autoHidden_ || fullscreenSuppressed_ || !window_.IsVisible()) {
+                    // When triggered via Alt+T while Dock is hidden/behind maximized apps, anchor neatly near bottom edge
+                    pt.y = monitor_.monitorRect.bottom - static_cast<LONG>(std::round(8.0f * monitor_.scale));
+                }
                 return pt;
             }
         }
@@ -799,7 +1010,7 @@ void DockController::PickCustomFlashColor(int previewItemIndex) {
     }
     CHOOSECOLORW cc = {};
     cc.lStructSize = sizeof(cc);
-    cc.hwndOwner = settingsWindow_.IsOpen() ? nullptr : window_.Handle();
+    cc.hwndOwner = nullptr;
     cc.lpCustColors = customPalette;
     cc.rgbResult = RGB(r, g, b);
     cc.Flags = CC_FULLOPEN | CC_RGBINIT;
@@ -897,7 +1108,8 @@ void DockController::HandleLeftClick(int itemIndex) {
         StartAnimationLoop();
         StepAnimationAndRender(true);
         if (temporarilySummoned_) {
-            SetTimer(window_.Handle(), kSummonHideTimerId, 450, nullptr);
+            dismissSummonOnTimer_ = true;
+            SetTimer(window_.Handle(), kSummonHideTimerId, 180, nullptr);
         }
         return;
     }
@@ -909,8 +1121,18 @@ void DockController::HandleLeftClick(int itemIndex) {
     StartAnimationLoop();
     StepAnimationAndRender(true);
 
-    if (temporarilySummoned_) {
-        SetTimer(window_.Handle(), kSummonHideTimerId, 450, nullptr);
+    if (itemCopy.kind != DockItemKind::StartMenu) {
+        if (temporarilySummoned_) {
+            dismissSummonOnTimer_ = true;
+            SetTimer(window_.Handle(), kSummonHideTimerId, 180, nullptr);
+        } else if (!launchedNew) {
+            // Existing window was focused/restored: re-evaluate auto-hide/Z-order immediately and after async restore settles
+            UpdateAutoHideState();
+            if (window_.Handle() && !windowDebouncePending_) {
+                windowDebouncePending_ = true;
+                SetTimer(window_.Handle(), kWindowDebounceTimerId, 80, nullptr);
+            }
+        }
     }
 }
 
@@ -926,7 +1148,16 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
         targetCopy = displayItems_[itemIndex];
     }
 
+    // Detach desktop owner BEFORE ContextMenu::Show calls SetForegroundWindow(dockHwnd);
+    // otherwise Windows permanently poisons GetLastActivePopup(Progman) = dockHwnd and steals focus on Win+D!
+    bool wasAnchored = window_.IsDesktopAnchored();
+    if (wasAnchored) {
+        window_.DetachDesktopOwner();
+    }
     UINT cmd = ContextMenu::Show(window_.Handle(), screenPt, hasTarget ? &targetCopy : nullptr, config_);
+    if (!temporarilySummoned_ && !fullscreenSuppressed_) {
+        UpdateAutoHideState();
+    }
     if (cmd == 0) return;
 
     switch (cmd) {
@@ -1161,7 +1392,7 @@ void DockController::AddAppsViaDialog() {
     std::vector<wchar_t> fileBuf(8192, L'\0');
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = window_.Handle();
+    ofn.hwndOwner = nullptr;
     ofn.lpstrFilter = L"应用程序与快捷方式 (*.exe;*.lnk)\0*.exe;*.lnk\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf.data();
     ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
@@ -1242,7 +1473,7 @@ void DockController::ChangeItemIconViaDialog(const DockItem& snap) {
     wchar_t fileBuf[MAX_PATH * 4] = {};
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = window_.Handle();
+    ofn.hwndOwner = nullptr;
     ofn.lpstrFilter = L"图标与图片 (*.png;*.ico;*.bmp;*.jpg;*.jpeg)\0*.png;*.ico;*.bmp;*.jpg;*.jpeg\0程序与图标库 (*.exe;*.dll)\0*.exe;*.dll\0所有文件 (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
@@ -1317,6 +1548,17 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
         handled = true;
         return 0;
     }
+    if (window_.TaskbarCreatedMessage() != 0 && msg == window_.TaskbarCreatedMessage()) {
+        // Explorer restarted: re-hook shell notifications and re-hide the new taskbar if configured
+        window_.ReRegisterShellHook();
+        if (config_.hideSystemTaskbar) {
+            taskbar_.SetHideTaskbarEnabled(true);
+        }
+        UpdateAutoHideState();
+        RecalculateWindowGeometry(!autoHidden_ && !fullscreenSuppressed_, true);
+        handled = true;
+        return 0;
+    }
 
     switch (msg) {
         case WM_NCHITTEST: {
@@ -1362,7 +1604,9 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
 
             if (!mouseInside_) {
                 mouseInside_ = true;
-                KillTimer(hwnd, kSummonHideTimerId);
+                if (!dismissSummonOnTimer_) {
+                    KillTimer(hwnd, kSummonHideTimerId);
+                }
                 TRACKMOUSEEVENT tme = {};
                 tme.cbSize = sizeof(tme);
                 tme.dwFlags = TME_LEAVE;
@@ -1467,6 +1711,10 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             return 0;
         }
         case WM_RBUTTONUP: {
+            if (isDraggingPinned_) {
+                EndDragReorder(true);
+            }
+            dragCandidateIndex_ = -1;
             float xDip = static_cast<float>(GET_X_LPARAM(lParam)) / monitor_.scale;
             float yDip = static_cast<float>(GET_Y_LPARAM(lParam)) / monitor_.scale;
             int idx = AnimationEngine::HitTest(displayItems_, xDip, yDip);
@@ -1501,11 +1749,14 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
                 KillTimer(hwnd, kWindowDebounceTimerId);
                 windowDebouncePending_ = false;
                 taskbar_.EnforceHiddenIfEnabled();
-                if (temporarilySummoned_ && !mouseInside_ && !previewPopup_.IsCursorInside() && !taskbar_.IsPeeking()) {
+                if (temporarilySummoned_ && (dismissSummonOnTimer_ ||
+                    (!mouseInside_ && !previewPopup_.IsCursorInside() && !taskbar_.IsPeeking()))) {
                     temporarilySummoned_ = false;
+                    dismissSummonOnTimer_ = false;
                 }
-                UpdateAutoHideState();
+                // Update display items first while hidden so UpdateAutoHideState() paints the latest frame before revealing!
                 RebuildDisplayItems();
+                UpdateAutoHideState();
                 // Do not resize window on normal app open/close (pre-allocated transparent headroom prevents jitter)
                 RecalculateWindowGeometry(!autoHidden_ && !fullscreenSuppressed_, false);
                 handled = true;
@@ -1521,7 +1772,9 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
             }
             if (wParam == kSummonHideTimerId) {
                 KillTimer(hwnd, kSummonHideTimerId);
-                if (!mouseInside_ && !taskbar_.IsPeeking() && !previewPopup_.IsCursorInside()) {
+                bool forceDismiss = dismissSummonOnTimer_;
+                dismissSummonOnTimer_ = false;
+                if (forceDismiss || (!mouseInside_ && !taskbar_.IsPeeking() && !previewPopup_.IsCursorInside())) {
                     temporarilySummoned_ = false;
                     previewPopup_.Hide();
                     previewActiveIndex_ = -1;
@@ -1535,6 +1788,36 @@ LRESULT DockController::HandleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, 
                 flashPreviewIndex_ = -1;
                 SyncFlashingFlags();
                 StepAnimationAndRender(true);
+                handled = true;
+                return 0;
+            }
+            if (wParam == kFlashClearTimerId) {
+                KillTimer(hwnd, kFlashClearTimerId);
+                const ULONGLONG now = GetTickCount64();
+                bool changed = false;
+                ULONGLONG nextDeadline = 0;
+                for (auto it = pendingFlashClear_.begin(); it != pendingFlashClear_.end(); ) {
+                    if (now >= it->second) {
+                        if (flashingWindows_.erase(it->first) > 0) {
+                            changed = true;
+                        }
+                        it = pendingFlashClear_.erase(it);
+                    } else {
+                        if (nextDeadline == 0 || it->second < nextDeadline) {
+                            nextDeadline = it->second;
+                        }
+                        ++it;
+                    }
+                }
+                if (nextDeadline > now) {
+                    SetTimer(hwnd, kFlashClearTimerId, static_cast<UINT>(nextDeadline - now + 20), nullptr);
+                }
+                if (changed) {
+                    SyncFlashingFlags();
+                    if (!autoHidden_ && !fullscreenSuppressed_) {
+                        StepAnimationAndRender(true);
+                    }
+                }
                 handled = true;
                 return 0;
             }
