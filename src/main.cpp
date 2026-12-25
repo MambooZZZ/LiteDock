@@ -1,11 +1,13 @@
 #include "app/DockController.h"
 #include "system/TaskbarController.h"
 #include "utils/Logger.h"
+#include "utils/Win32Helpers.h"
 
 #include <windows.h>
 #include <objbase.h>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 
 namespace {
 
@@ -54,11 +56,56 @@ LONG WINAPI UnhandledExceptionRestore(EXCEPTION_POINTERS* ep) {
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
-    // Enforce single instance
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\LiteDock_SingleInstance_Mutex");
-    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (mutex) CloseHandle(mutex);
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
+    // Handle brief helper sub-commands (isolated file picker & elevated Task Scheduler auto-start)
+    if (lpCmdLine && lpCmdLine[0] != L'\0') {
+        if (wcsstr(lpCmdLine, L"--pick-apps") != nullptr) {
+            return litedock::RunFilePickerHelper(litedock::FilePickerMode::AppsMulti);
+        }
+        if (wcsstr(lpCmdLine, L"--pick-icon") != nullptr) {
+            return litedock::RunFilePickerHelper(litedock::FilePickerMode::IconSingle);
+        }
+        if (wcsstr(lpCmdLine, L"--set-autostart-on") != nullptr) {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            bool ok = litedock::SetAutoStartTaskDirect(true);
+            if (SUCCEEDED(hr)) CoUninitialize();
+            return ok ? 0 : 1;
+        }
+        if (wcsstr(lpCmdLine, L"--set-autostart-off") != nullptr) {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            bool ok = litedock::SetAutoStartTaskDirect(false);
+            if (SUCCEEDED(hr)) CoUninitialize();
+            return ok ? 0 : 1;
+        }
+        if (const wchar_t* waitArg = wcsstr(lpCmdLine, L"--wait-pid ")) {
+            DWORD oldPid = wcstoul(waitArg + 11, nullptr, 10);
+            if (oldPid != 0 && oldPid != GetCurrentProcessId()) {
+                HANDLE hOld = OpenProcess(SYNCHRONIZE, FALSE, oldPid);
+                if (hOld) {
+                    WaitForSingleObject(hOld, 5000);
+                    CloseHandle(hOld);
+                }
+            }
+        }
+    }
+
+    // Enforce single instance (with brief retry when handing off from a restarting instance)
+    const bool isRestartHandoff = (lpCmdLine && wcsstr(lpCmdLine, L"--wait-pid ") != nullptr);
+    HANDLE mutex = nullptr;
+    for (int attempt = 0; attempt < (isRestartHandoff ? 20 : 1); ++attempt) {
+        mutex = CreateMutexW(nullptr, TRUE, L"Local\\LiteDock_SingleInstance_Mutex");
+        if (mutex && GetLastError() != ERROR_ALREADY_EXISTS) {
+            break;
+        }
+        if (mutex) {
+            CloseHandle(mutex);
+            mutex = nullptr;
+        }
+        if (isRestartHandoff) {
+            Sleep(100);
+        }
+    }
+    if (!mutex) {
         return 0;
     }
 

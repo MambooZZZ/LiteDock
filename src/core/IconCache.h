@@ -21,6 +21,7 @@ public:
 private:
     Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadFromImageFile(const std::wstring& filePath);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadFromAumid(const std::wstring& aumid);
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadFromExecutableDirect(const std::wstring& path, int iconIndex = 0);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadFromShellPath(const std::wstring& path);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> LoadFromWindowHandle(HWND hwnd);
     Microsoft::WRL::ComPtr<ID2D1Bitmap> CreateBitmapFromHIcon(HICON hIcon);

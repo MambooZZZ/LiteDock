@@ -44,6 +44,16 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
             AppendMenuW(menu, rightFlags, IDM_ITEM_MOVE_RIGHT, L"向右移动一位");
             AppendMenuW(menu, MF_STRING, IDM_ITEM_REMOVE, L"从 Dock 移除此图标");
         }
+        size_t liveWinCount = 0;
+        for (HWND h : item->windows) {
+            if (h && IsWindow(h)) ++liveWinCount;
+        }
+        if (liveWinCount > 0) {
+            std::wstring closeText = (liveWinCount > 1)
+                                         ? (L"关闭所有窗口 (" + std::to_wstring(liveWinCount) + L")")
+                                         : L"关闭窗口";
+            AppendMenuW(menu, MF_STRING, IDM_ITEM_CLOSE, closeText.c_str());
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
 
@@ -55,8 +65,13 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING, IDM_OPEN_SETTINGS, L"偏好设置...");
-    AppendMenuW(menu, MF_STRING | (IsAutoStartEnabled() ? MF_CHECKED : 0),
-                IDM_TOGGLE_AUTOSTART, L"开机自动启动");
+    bool hasElevatedTask = IsAutoStartTaskEnabled();
+    bool hasLegacyOnly = !hasElevatedTask && IsLegacyAutoStartEnabled();
+    const wchar_t* autoStartLabel = hasLegacyOnly
+                                        ? L"开机自动启动 (旧版慢速，点击升级免 UAC)"
+                                        : L"开机自动启动 (管理员免 UAC)";
+    AppendMenuW(menu, MF_STRING | ((hasElevatedTask || hasLegacyOnly) ? MF_CHECKED : 0),
+                IDM_TOGGLE_AUTOSTART, autoStartLabel);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     AppendMenuW(menu, MF_STRING | (config.hideSystemTaskbar ? MF_CHECKED : 0),
@@ -101,6 +116,9 @@ UINT ContextMenu::Show(HWND ownerHwnd, POINT screenPt, const DockItem* item, con
         AppendMenuW(menu, MF_STRING, IDM_IMPORT_NEXUS, L"重新从 Nexus 导入固定图标");
     }
     AppendMenuW(menu, MF_STRING, IDM_OPEN_CONFIG, L"打开配置文件 (config.json)");
+    if (!IsProcessElevated()) {
+        AppendMenuW(menu, MF_STRING, IDM_RESTART_ADMIN, L"以管理员身份重启 LiteDock");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出 LiteDock (恢复系统任务栏)");
 

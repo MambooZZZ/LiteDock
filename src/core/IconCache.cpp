@@ -243,8 +243,79 @@ ComPtr<ID2D1Bitmap> IconCache::CreateBitmapFromHIcon(HICON hIcon) {
     return CreateBitmapFromWicSource(wicBmp.Get());
 }
 
+ComPtr<ID2D1Bitmap> IconCache::LoadFromExecutableDirect(const std::wstring& path, int iconIndex) {
+    if (path.empty() || !FileExists(path)) return nullptr;
+
+    std::wstring lower = ToLower(path);
+    auto hasExt = [&](const wchar_t* ext) {
+        size_t elen = wcslen(ext);
+        return lower.size() > elen && lower.compare(lower.size() - elen, elen, ext) == 0;
+    };
+    if (!hasExt(L".exe") && !hasExt(L".dll")) {
+        return nullptr;
+    }
+
+    // Pure Win32 PE icon resource extraction: zero Shell32 COM, zero third-party Shell Extensions loaded!
+    HICON hIcon = nullptr;
+    UINT iconId = 0;
+    UINT extracted = PrivateExtractIconsW(path.c_str(), iconIndex, 64, 64, &hIcon, &iconId, 1, LR_DEFAULTCOLOR);
+    if (extracted == 0 || extracted == 0xFFFFFFFF || !hIcon) {
+        hIcon = nullptr;
+        extracted = PrivateExtractIconsW(path.c_str(), iconIndex, 48, 48, &hIcon, &iconId, 1, LR_DEFAULTCOLOR);
+    }
+    if (extracted > 0 && extracted != 0xFFFFFFFF && hIcon) {
+        auto bmp = CreateBitmapFromHIcon(hIcon);
+        DestroyIcon(hIcon);
+        if (bmp) return bmp;
+    }
+    return nullptr;
+}
+
 ComPtr<ID2D1Bitmap> IconCache::LoadFromShellPath(const std::wstring& path) {
-    // Use lightweight shared system ImageList (48px EXTRALARGE / 256px JUMBO) - avoids heavy thumbnail COM DLLs
+    if (path.empty()) return nullptr;
+
+    // 1. Prefer pure Win32 / WIC extraction to avoid loading third-party Shell Extensions into LiteDock
+    std::wstring lower = ToLower(path);
+    auto hasExt = [&](const wchar_t* ext) {
+        size_t elen = wcslen(ext);
+        return lower.size() > elen && lower.compare(lower.size() - elen, elen, ext) == 0;
+    };
+
+    if (hasExt(L".exe") || hasExt(L".dll")) {
+        if (auto bmp = LoadFromExecutableDirect(path, 0)) {
+            return bmp;
+        }
+    } else if (hasExt(L".ico") || hasExt(L".png") || hasExt(L".bmp") || hasExt(L".jpg") || hasExt(L".jpeg")) {
+        if (auto bmp = LoadFromImageFile(path)) {
+            return bmp;
+        }
+    } else if (hasExt(L".lnk")) {
+        ShortcutInfo info;
+        if (ResolveShortcut(path, info)) {
+            if (!info.iconPath.empty()) {
+                wchar_t expanded[MAX_PATH * 2] = {};
+                std::wstring iconFile = info.iconPath;
+                if (ExpandEnvironmentStringsW(info.iconPath.c_str(), expanded, MAX_PATH * 2) > 0) {
+                    iconFile = expanded;
+                }
+                if (auto bmp = LoadFromExecutableDirect(iconFile, info.iconIndex)) {
+                    return bmp;
+                }
+                if (FileExists(iconFile)) {
+                    if (auto bmp = LoadFromImageFile(iconFile)) {
+                        return bmp;
+                    }
+                }
+            }
+            if (!info.targetPath.empty()) {
+                if (auto bmp = LoadFromExecutableDirect(info.targetPath, 0)) {
+                    return bmp;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to lightweight shared system ImageList (48px EXTRALARGE / 256px JUMBO) for non-PE/virtual targets
     SHFILEINFOW sfi = {};
     if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_SYSICONINDEX)) {
         // Try SHIL_EXTRALARGE (48x48) first; on 150% DPI Win11 this is crisp and avoids 256px jumbo padding issues

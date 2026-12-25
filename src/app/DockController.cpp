@@ -1166,6 +1166,15 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
                 HandleLeftClick(itemIndex);
             }
             break;
+        case IDM_ITEM_CLOSE:
+            if (hasTarget) {
+                for (HWND h : targetCopy.windows) {
+                    if (h && IsWindow(h)) {
+                        PostMessageW(h, WM_CLOSE, 0, 0);
+                    }
+                }
+            }
+            break;
         case IDM_ITEM_RUN_ADMIN:
             if (hasTarget) {
                 Launcher::LaunchNewInstance(targetCopy, true);
@@ -1228,7 +1237,11 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
             OpenSettingsWindow();
             break;
         case IDM_TOGGLE_AUTOSTART:
-            SetAutoStartEnabled(!IsAutoStartEnabled());
+            if (!IsAutoStartTaskEnabled() && IsLegacyAutoStartEnabled()) {
+                SetAutoStartEnabled(true); // One-click upgrade from legacy HKCU Run to elevated logon task
+            } else {
+                SetAutoStartEnabled(!IsAutoStartEnabled());
+            }
             settingsWindow_.RefreshFromConfig();
             break;
         case IDM_TOGGLE_HIDE_TASKBAR:
@@ -1317,6 +1330,11 @@ void DockController::HandleContextMenu(POINT screenPt, int itemIndex) {
         case IDM_OPEN_CONFIG:
             ShellExecuteW(nullptr, L"open", configMgr_->GetConfigPath().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
+        case IDM_RESTART_ADMIN:
+            if (RestartAsAdmin()) {
+                PostQuitMessage(0);
+            }
+            break;
         case IDM_EXIT:
             PostQuitMessage(0);
             break;
@@ -1389,37 +1407,12 @@ bool DockController::AddPinnedFilePath(const std::wstring& wpath) {
 }
 
 void DockController::AddAppsViaDialog() {
-    std::vector<wchar_t> fileBuf(8192, L'\0');
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = nullptr;
-    ofn.lpstrFilter = L"应用程序与快捷方式 (*.exe;*.lnk)\0*.exe;*.lnk\0所有文件 (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuf.data();
-    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
-    ofn.lpstrTitle = L"选择要添加到 LiteDock 的应用或快捷方式";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT |
-                OFN_EXPLORER | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
-
-    if (!GetOpenFileNameW(&ofn)) return;
+    std::vector<std::wstring> picked;
+    if (!ShowIsolatedFilePicker(FilePickerMode::AppsMulti, picked)) return;
 
     bool added = false;
-    const wchar_t* p = fileBuf.data();
-    std::wstring first(p);
-    p += first.size() + 1;
-
-    if (*p == L'\0') {
-        // Single file selected
-        added = AddPinnedFilePath(first);
-    } else {
-        // Multiple files selected: first is directory, subsequent strings are filenames
-        while (*p != L'\0') {
-            std::wstring name(p);
-            p += name.size() + 1;
-            std::wstring full = first;
-            if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
-            full += name;
-            if (AddPinnedFilePath(full)) added = true;
-        }
+    for (const auto& path : picked) {
+        if (AddPinnedFilePath(path)) added = true;
     }
 
     if (added) {
@@ -1467,22 +1460,16 @@ void DockController::PinRunningItem(const DockItem& snap) {
 }
 
 void DockController::ChangeItemIconViaDialog(const DockItem& snap) {
+    if (FindPinnedIndex(snap) < 0) return;
+
+    std::vector<std::wstring> picked;
+    if (!ShowIsolatedFilePicker(FilePickerMode::IconSingle, picked) || picked.empty()) return;
+
+    // Re-locate index after isolated picker closes in case pinnedItems changed while dialog was open
     int idx = FindPinnedIndex(snap);
     if (idx < 0) return;
 
-    wchar_t fileBuf[MAX_PATH * 4] = {};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = nullptr;
-    ofn.lpstrFilter = L"图标与图片 (*.png;*.ico;*.bmp;*.jpg;*.jpeg)\0*.png;*.ico;*.bmp;*.jpg;*.jpeg\0程序与图标库 (*.exe;*.dll)\0*.exe;*.dll\0所有文件 (*.*)\0*.*\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
-    ofn.lpstrTitle = L"选择自定义图标";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
-
-    if (!GetOpenFileNameW(&ofn)) return;
-
-    config_.pinnedItems[idx].customIconPath = fileBuf;
+    config_.pinnedItems[idx].customIconPath = picked.front();
     configMgr_->Save(config_);
     renderer_.GetIconCache().Clear();
     RebuildDisplayItems();

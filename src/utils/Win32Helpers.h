@@ -28,9 +28,21 @@ struct ChromeProfileInfo {
 
 bool ResolveShortcut(const std::wstring& lnkPath, ShortcutInfo& out);
 std::wstring GetProcessImagePath(DWORD pid);
+enum class FilePickerMode {
+    AppsMulti,
+    IconSingle
+};
+
 bool FileExists(const std::wstring& path);
+bool IsProcessElevated();
+bool RestartAsAdmin();
+bool IsAutoStartTaskEnabled();
+bool IsLegacyAutoStartEnabled();
 bool IsAutoStartEnabled();
 bool SetAutoStartEnabled(bool enabled);
+bool SetAutoStartTaskDirect(bool enabled);
+bool ShowIsolatedFilePicker(FilePickerMode mode, std::vector<std::wstring>& outPaths);
+int RunFilePickerHelper(FilePickerMode mode);
 bool IsChromeExePath(const std::wstring& normalizedExeLower);
 std::vector<ChromeProfileInfo> QueryChromeProfiles();
 

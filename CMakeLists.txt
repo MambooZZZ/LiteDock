@@ -73,4 +73,5 @@ target_link_libraries(LiteDock PRIVATE
     gdi32
     advapi32
     psapi
+    taskschd
 )

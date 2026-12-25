@@ -8,6 +8,7 @@ namespace litedock {
 
 enum MenuCommandId : UINT {
     IDM_ITEM_OPEN = 40001,
+    IDM_ITEM_CLOSE,
     IDM_ITEM_RUN_ADMIN,
     IDM_ITEM_PIN,
     IDM_ITEM_CHANGE_ICON,
@@ -38,6 +39,7 @@ enum MenuCommandId : UINT {
     IDM_FLASH_PREVIEW,
     IDM_IMPORT_NEXUS,
     IDM_OPEN_CONFIG,
+    IDM_RESTART_ADMIN,
     IDM_EXIT
 };
 

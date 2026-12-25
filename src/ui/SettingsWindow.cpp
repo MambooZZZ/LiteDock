@@ -231,7 +231,7 @@ void SettingsWindow::CreateControls() {
         y += dip(28.0f);
     };
 
-    addCheckPair(L"开机自动启动 LiteDock", IDC_CHK_AUTOSTART, L"隐藏 Windows 系统任务栏", IDC_CHK_HIDE_TASKBAR);
+    addCheckPair(L"开机自启 (管理员免 UAC)", IDC_CHK_AUTOSTART, L"隐藏 Windows 系统任务栏", IDC_CHK_HIDE_TASKBAR);
     addCheckPair(L"最大化窗口时自动隐藏", IDC_CHK_AUTOHIDE_MAX, L"全屏/游戏时完全隐藏", IDC_CHK_HIDE_FULLSCREEN);
     addCheckPair(L"隐藏时底部边缘唤出", IDC_CHK_EDGE_SUMMON, L"Win+D 显示桌面保持可见", IDC_CHK_WIN_D);
     addCheckPair(L"悬停多窗口实时预览", IDC_CHK_PREVIEW, L"锁定图标位置 (防误拖排序)", IDC_CHK_LOCK_ICONS);
@@ -384,6 +384,9 @@ LRESULT SettingsWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 case IDC_CHK_AUTOSTART: {
                     bool en = (IsDlgButtonChecked(hwnd_, id) == BST_CHECKED);
                     SetAutoStartEnabled(en);
+                    syncing_ = true;
+                    CheckDlgButton(hwnd_, IDC_CHK_AUTOSTART, IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
+                    syncing_ = false;
                     break;
                 }
                 case IDC_CHK_HIDE_TASKBAR: {
